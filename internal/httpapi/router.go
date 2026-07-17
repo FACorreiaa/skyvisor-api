@@ -90,6 +90,7 @@ func New(deps Dependencies) http.Handler {
 		api.Delete("/shares/{token}", revokeShare(deps.Shares))
 		api.Post("/devices", registerDevice(deps.Devices))
 		api.Post("/billing/checkout", createCheckout(deps.Billing, deps.Accounts))
+		api.Post("/billing/portal", createPortal(deps.Billing))
 		api.Post("/billing/dev-activate-pro", devActivatePro(deps.Billing, deps.Accounts))
 		api.Post("/assistant", assistantHandler(deps.Assistant, deps.Trips, deps.Flights))
 		api.Get("/events", eventStream(deps.Hub))

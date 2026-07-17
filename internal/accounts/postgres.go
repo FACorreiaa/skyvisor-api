@@ -83,6 +83,18 @@ func (s *PostgresStore) Get(ctx context.Context, id string) (Account, error) {
 	return account, err
 }
 
+func (s *PostgresStore) GetByStripeCustomer(ctx context.Context, customerID string) (Account, error) {
+	customerID = strings.TrimSpace(customerID)
+	if customerID == "" {
+		return Account{}, ErrNotFound
+	}
+	account, err := s.scanAccount(s.pool.QueryRow(ctx, accountSelect+` where stripe_customer_id = $1`, customerID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	return account, err
+}
+
 func (s *PostgresStore) SetPlan(ctx context.Context, id string, plan domain.Plan, customerID, subscriptionID string) (Account, error) {
 	watchLimit := domain.FreeWatchLimit
 	if plan == domain.PlanPro {

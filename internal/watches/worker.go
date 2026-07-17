@@ -7,19 +7,23 @@ import (
 
 	"github.com/FACorreiaa/skyvisor-api/internal/accounts"
 	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
+	"github.com/FACorreiaa/skyvisor-api/internal/devices"
 	"github.com/FACorreiaa/skyvisor-api/internal/domain"
 	"github.com/FACorreiaa/skyvisor-api/internal/events"
 	"github.com/FACorreiaa/skyvisor-api/internal/notify"
+	"github.com/FACorreiaa/skyvisor-api/internal/push"
 )
 
-// Worker polls active watches and publishes change events to the SSE hub
-// and optional email mailer.
+// Worker polls active watches and publishes change events to the SSE hub,
+// email mailer, and mobile push channels.
 type Worker struct {
 	Store    Store
 	Accounts accounts.Store
+	Devices  devices.Store
 	Flights  aviation.Source
 	Hub      *events.Hub
 	Mailer   notify.Mailer
+	Push     push.Pusher
 	Interval time.Duration
 }
 
@@ -90,6 +94,7 @@ func (w *Worker) refresh(ctx context.Context, item ActiveWatch) {
 		w.Hub.Publish(event)
 	}
 	w.emailAlert(ctx, event)
+	w.pushAlert(ctx, event)
 }
 
 func (w *Worker) emailAlert(ctx context.Context, event domain.StreamEvent) {
@@ -110,5 +115,25 @@ func (w *Worker) emailAlert(ctx context.Context, event domain.StreamEvent) {
 	defer cancel()
 	if err := w.Mailer.SendAlert(mailCtx, alert); err != nil {
 		slog.ErrorContext(ctx, "send flight alert email", "error", err, "account_id", account.ID)
+	}
+}
+
+func (w *Worker) pushAlert(ctx context.Context, event domain.StreamEvent) {
+	if w.Push == nil || w.Devices == nil {
+		return
+	}
+	deviceList, err := w.Devices.ListByAccount(ctx, event.AccountID)
+	if err != nil {
+		slog.DebugContext(ctx, "list devices for push", "error", err)
+		return
+	}
+	title, body, data := push.FormatPushAlert(event)
+	for _, device := range deviceList {
+		pushCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		err := w.Push.SendAlert(pushCtx, device, title, body, data)
+		cancel()
+		if err != nil {
+			slog.ErrorContext(ctx, "send push alert", "error", err, "platform", device.Platform, "account_id", event.AccountID)
+		}
 	}
 }

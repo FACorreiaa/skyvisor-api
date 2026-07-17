@@ -22,6 +22,7 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/events"
 	"github.com/FACorreiaa/skyvisor-api/internal/httpapi"
 	"github.com/FACorreiaa/skyvisor-api/internal/notify"
+	"github.com/FACorreiaa/skyvisor-api/internal/push"
 	"github.com/FACorreiaa/skyvisor-api/internal/shares"
 	"github.com/FACorreiaa/skyvisor-api/internal/trips"
 	"github.com/FACorreiaa/skyvisor-api/internal/watches"
@@ -83,6 +84,7 @@ func run(ctx context.Context) error {
 	flightSource := aviation.New(cfg.AviationstackKey)
 	accountStore := accounts.NewPostgresStore(pool)
 	watchStore := watches.NewPostgresStore(pool)
+	deviceStore := devices.NewPostgresStore(pool)
 	mailer := notify.New(notify.Config{
 		Host:     cfg.SMTPHost,
 		Port:     cfg.SMTPPort,
@@ -91,13 +93,36 @@ func run(ctx context.Context) error {
 		From:     cfg.SMTPFrom,
 	})
 	billingService := billing.New(billing.Config{
-		SecretKey:     cfg.StripeSecretKey,
-		WebhookSecret: cfg.StripeWebhookSecret,
-		PriceID:       cfg.StripePriceID,
-		SuccessURL:    cfg.StripeSuccessURL,
-		CancelURL:     cfg.StripeCancelURL,
-		DevMode:       cfg.BillingDevMode,
+		SecretKey:           cfg.StripeSecretKey,
+		WebhookSecret:       cfg.StripeWebhookSecret,
+		PriceID:             cfg.StripePriceID,
+		SuccessURL:          cfg.StripeSuccessURL,
+		CancelURL:           cfg.StripeCancelURL,
+		PortalReturnURL:     cfg.StripePortalReturnURL,
+		AllowPromotionCodes: cfg.StripeAllowPromoCodes,
+		DevMode:             cfg.BillingDevMode,
 	})
+	if billingService.Configured() && billingService.LiveMode() {
+		slog.Info("stripe live mode enabled")
+	}
+
+	var apnsPusher push.Pusher
+	if apns, apnsErr := push.NewAPNS(push.Config{
+		KeyPath:    cfg.APNSKeyPath,
+		KeyPEM:     cfg.APNSKeyPEM,
+		KeyID:      cfg.APNSKeyID,
+		TeamID:     cfg.APNSTeamID,
+		Topic:      cfg.APNSTopic,
+		Production: cfg.APNSProduction,
+	}); apnsErr == nil {
+		apnsPusher = apns
+		slog.Info("apns push enabled", "production", cfg.APNSProduction, "topic", cfg.APNSTopic)
+	} else if !errors.Is(apnsErr, push.ErrNotConfigured) {
+		return fmt.Errorf("initialize apns: %w", apnsErr)
+	} else {
+		slog.Warn("apns not configured; ios push alerts will log only")
+	}
+	pusher := push.MultiPusher{APNS: apnsPusher, Fallback: push.LogPusher{}}
 
 	handler := httpapi.New(httpapi.Dependencies{
 		Auth:      identity,
@@ -105,7 +130,7 @@ func run(ctx context.Context) error {
 		Trips:     trips.NewPostgresStore(pool),
 		Watches:   watchStore,
 		Shares:    shares.NewPostgresStore(pool),
-		Devices:   devices.NewPostgresStore(pool),
+		Devices:   deviceStore,
 		Flights:   flightSource,
 		Assistant: ai,
 		Importer:  importer,
@@ -130,16 +155,23 @@ func run(ctx context.Context) error {
 	worker := &watches.Worker{
 		Store:    watchStore,
 		Accounts: accountStore,
+		Devices:  deviceStore,
 		Flights:  flightSource,
 		Hub:      hub,
 		Mailer:   mailer,
+		Push:     pusher,
 		Interval: cfg.WatchPollInterval,
 	}
 	go worker.Run(ctx)
 
 	serverErrors := make(chan error, 1)
 	go func() {
-		slog.Info("skyvisor api listening", "address", cfg.Address, "billing_dev_mode", cfg.BillingDevMode)
+		slog.Info("skyvisor api listening",
+			"address", cfg.Address,
+			"billing_dev_mode", billingService.DevMode(),
+			"stripe_configured", billingService.Configured(),
+			"apns_configured", apnsPusher != nil && apnsPusher.Configured(),
+		)
 		if serveErr := server.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			serverErrors <- serveErr
 		}

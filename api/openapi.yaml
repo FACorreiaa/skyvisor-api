@@ -201,6 +201,35 @@ paths:
           description: Stripe Checkout session URL
         "503":
           description: Stripe is not configured
+  /v1/billing/portal:
+    post:
+      operationId: createBillingPortal
+      responses:
+        "200":
+          description: Stripe Customer Portal session URL
+        "409":
+          description: Account has no Stripe customer yet
+        "503":
+          description: Stripe is not configured
+  /v1/devices:
+    post:
+      operationId: registerDevice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [platform, token]
+              properties:
+                platform:
+                  type: string
+                  enum: [ios, android, web]
+                token:
+                  type: string
+      responses:
+        "201":
+          description: Device registered for push alerts
   /v1/events:
     get:
       operationId: streamEvents

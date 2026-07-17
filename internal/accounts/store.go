@@ -58,6 +58,7 @@ type Store interface {
 	// first sight. It is safe to call concurrently for the same identity.
 	Resolve(context.Context, Identity) (Account, error)
 	Get(context.Context, string) (Account, error)
+	GetByStripeCustomer(context.Context, string) (Account, error)
 	SetPlan(context.Context, string, domain.Plan, string, string) (Account, error)
 	MarkProTrialUsed(context.Context, string) error
 	SetStripeCustomer(context.Context, string, string) error
@@ -120,6 +121,21 @@ func (s *MemoryStore) Get(_ context.Context, id string) (Account, error) {
 		return Account{}, ErrNotFound
 	}
 	return account, nil
+}
+
+func (s *MemoryStore) GetByStripeCustomer(_ context.Context, customerID string) (Account, error) {
+	customerID = strings.TrimSpace(customerID)
+	if customerID == "" {
+		return Account{}, ErrNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, account := range s.byID {
+		if account.StripeCustomerID == customerID {
+			return account, nil
+		}
+	}
+	return Account{}, ErrNotFound
 }
 
 func (s *MemoryStore) SetPlan(_ context.Context, id string, plan domain.Plan, customerID, subscriptionID string) (Account, error) {

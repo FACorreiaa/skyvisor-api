@@ -35,8 +35,30 @@ func createCheckout(service *billing.Service, accountsStore accounts.Store) http
 			writeError(w, http.StatusBadGateway, "billing_error", "Unable to start checkout")
 			return
 		}
-		if account.StripeCustomerID == "" && accountsStore != nil {
-			// Customer is created by Stripe during checkout; metadata carries account id.
+		writeJSON(w, http.StatusOK, map[string]string{"id": session.ID, "url": session.URL})
+	}
+}
+
+func createPortal(service *billing.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if service == nil || !service.Configured() {
+			writeError(w, http.StatusServiceUnavailable, "billing_unavailable", "Stripe billing is not configured")
+			return
+		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		session, err := service.CreatePortalSession(r.Context(), account.StripeCustomerID)
+		if errors.Is(err, billing.ErrPortalUnavailable) {
+			writeError(w, http.StatusConflict, "no_customer", "Subscribe first to manage billing in the Stripe portal")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "stripe portal", "error", err)
+			writeError(w, http.StatusBadGateway, "billing_error", "Unable to open the billing portal")
+			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"id": session.ID, "url": session.URL})
 	}
@@ -97,25 +119,35 @@ func stripeWebhook(service *billing.Service, accountsStore accounts.Store) http.
 				writeError(w, http.StatusInternalServerError, "internal_error", "Unable to activate Pro")
 				return
 			}
-		case "customer.subscription.deleted":
-			deleted, parseErr := billing.ParseSubscriptionDeleted(event.Data.Object)
+		case "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
+			sub, parseErr := billing.ParseSubscriptionEvent(event.Data.Object)
 			if parseErr != nil {
-				slog.ErrorContext(r.Context(), "parse subscription deleted", "error", parseErr)
+				slog.ErrorContext(r.Context(), "parse subscription event", "error", parseErr)
 				writeError(w, http.StatusBadRequest, "invalid_event", "Unable to parse subscription")
 				return
 			}
-			accountID := deleted.AccountID
+			accountID := sub.AccountID
+			if accountID == "" && sub.CustomerID != "" {
+				if account, lookupErr := accountsStore.GetByStripeCustomer(r.Context(), sub.CustomerID); lookupErr == nil {
+					accountID = account.ID
+				}
+			}
 			if accountID == "" {
-				// Without metadata we cannot safely downgrade; acknowledge and log.
-				slog.WarnContext(r.Context(), "subscription deleted without account metadata", "subscription_id", deleted.SubscriptionID)
+				slog.WarnContext(r.Context(), "subscription event without account", "type", event.Type, "subscription_id", sub.SubscriptionID)
 				writeJSON(w, http.StatusOK, map[string]string{"status": "ignored"})
 				return
 			}
-			if _, err := accountsStore.SetPlan(r.Context(), accountID, domain.PlanFree, deleted.CustomerID, ""); err != nil {
-				slog.ErrorContext(r.Context(), "downgrade from subscription deleted", "error", err)
+			plan := domain.PlanFree
+			if event.Type != "customer.subscription.deleted" && billing.IsProStatus(sub.Status) {
+				plan = domain.PlanPro
+			}
+			if _, err := accountsStore.SetPlan(r.Context(), accountID, plan, sub.CustomerID, sub.SubscriptionID); err != nil {
+				slog.ErrorContext(r.Context(), "apply subscription plan", "error", err, "account_id", accountID, "plan", plan)
 				writeError(w, http.StatusInternalServerError, "internal_error", "Unable to update plan")
 				return
 			}
+		case "invoice.payment_failed":
+			slog.WarnContext(r.Context(), "stripe invoice payment failed", "payload_len", len(event.Data.Object))
 		default:
 			// Acknowledge unknown events so Stripe does not retry forever.
 		}

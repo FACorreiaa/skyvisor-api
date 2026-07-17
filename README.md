@@ -51,7 +51,9 @@ No client secret is required by this resource server. Browser and mobile client 
 - Trip-grounded **disruption assistant** (`POST /v1/assistant` with `trip_id`)
 - **Pickup share links**: `POST /v1/watches/{id}/share`, public `GET /public/shares/{token}`
 - **Push device registration**: `POST /v1/devices` (`ios` | `android` | `web`) for APNs/FCM wiring
-- Entitlements on `/v1/me` plus Stripe Checkout (`STRIPE_*`) or local `BILLING_DEV_MODE=true`
+- Entitlements on `/v1/me` plus **production Stripe** Checkout + Customer Portal + subscription webhooks (`STRIPE_*`)
+- **APNs** push delivery for registered iOS devices (`APNS_*`); logs when not configured
+- Local-only `BILLING_DEV_MODE=true` (forced off for `sk_live_` keys)
 
 ```sh
 # after deploying schema changes

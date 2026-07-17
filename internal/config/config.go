@@ -19,22 +19,30 @@ type Config struct {
 	AssistantModel    string
 	OpenRouterAPIKey  string
 	OpenRouterBaseURL string
-	StripeSecretKey   string
-	StripeWebhookSecret string
-	StripePriceID     string
-	StripeSuccessURL  string
-	StripeCancelURL   string
-	BillingDevMode    bool
-	WatchPollInterval time.Duration
-	SMTPHost          string
-	SMTPPort          string
-	SMTPUsername      string
-	SMTPPassword      string
-	SMTPFrom          string
-	ReadHeaderTimeout time.Duration
-	ReadTimeout       time.Duration
-	WriteTimeout      time.Duration
-	IdleTimeout       time.Duration
+	StripeSecretKey       string
+	StripeWebhookSecret   string
+	StripePriceID         string
+	StripeSuccessURL      string
+	StripeCancelURL       string
+	StripePortalReturnURL string
+	StripeAllowPromoCodes bool
+	BillingDevMode        bool
+	WatchPollInterval     time.Duration
+	SMTPHost              string
+	SMTPPort              string
+	SMTPUsername          string
+	SMTPPassword          string
+	SMTPFrom              string
+	APNSKeyPath           string
+	APNSKeyPEM            string
+	APNSKeyID             string
+	APNSTeamID            string
+	APNSTopic             string
+	APNSProduction        bool
+	ReadHeaderTimeout     time.Duration
+	ReadTimeout           time.Duration
+	WriteTimeout          time.Duration
+	IdleTimeout           time.Duration
 }
 
 func Load() (Config, error) {
@@ -46,19 +54,27 @@ func Load() (Config, error) {
 		AviationstackKey:    os.Getenv("AVIATIONSTACK_API_KEY"),
 		GoogleAPIKey:        os.Getenv("GOOGLE_API_KEY"),
 		GenAIModel:          value("GENAI_MODEL", "gemini-2.5-flash"),
-		StripeSecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
-		StripeWebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
-		StripePriceID:       os.Getenv("STRIPE_PRICE_ID"),
-		StripeSuccessURL:    value("STRIPE_SUCCESS_URL", "http://127.0.0.1:6969/watches?upgraded=1"),
-		StripeCancelURL:     value("STRIPE_CANCEL_URL", "http://127.0.0.1:6969/watches?checkout=cancelled"),
-		BillingDevMode:      os.Getenv("BILLING_DEV_MODE") == "true" || os.Getenv("BILLING_DEV_MODE") == "1",
-		WatchPollInterval:   45 * time.Second,
-		SMTPHost:            os.Getenv("SMTP_HOST"),
-		SMTPPort:            value("SMTP_PORT", "587"),
-		SMTPUsername:        os.Getenv("SMTP_USERNAME"),
-		SMTPPassword:        os.Getenv("SMTP_PASSWORD"),
-		SMTPFrom:            os.Getenv("SMTP_FROM"),
-		ReadHeaderTimeout:   5 * time.Second,
+		StripeSecretKey:       os.Getenv("STRIPE_SECRET_KEY"),
+		StripeWebhookSecret:   os.Getenv("STRIPE_WEBHOOK_SECRET"),
+		StripePriceID:         os.Getenv("STRIPE_PRICE_ID"),
+		StripeSuccessURL:      value("STRIPE_SUCCESS_URL", "http://127.0.0.1:6969/watches?upgraded=1"),
+		StripeCancelURL:       value("STRIPE_CANCEL_URL", "http://127.0.0.1:6969/watches?checkout=cancelled"),
+		StripePortalReturnURL: value("STRIPE_PORTAL_RETURN_URL", "http://127.0.0.1:6969/settings"),
+		StripeAllowPromoCodes: os.Getenv("STRIPE_ALLOW_PROMO_CODES") == "true" || os.Getenv("STRIPE_ALLOW_PROMO_CODES") == "1",
+		BillingDevMode:        os.Getenv("BILLING_DEV_MODE") == "true" || os.Getenv("BILLING_DEV_MODE") == "1",
+		WatchPollInterval:     45 * time.Second,
+		SMTPHost:              os.Getenv("SMTP_HOST"),
+		SMTPPort:              value("SMTP_PORT", "587"),
+		SMTPUsername:          os.Getenv("SMTP_USERNAME"),
+		SMTPPassword:          os.Getenv("SMTP_PASSWORD"),
+		SMTPFrom:              os.Getenv("SMTP_FROM"),
+		APNSKeyPath:           os.Getenv("APNS_KEY_PATH"),
+		APNSKeyPEM:            os.Getenv("APNS_KEY_PEM"),
+		APNSKeyID:             os.Getenv("APNS_KEY_ID"),
+		APNSTeamID:            os.Getenv("APNS_TEAM_ID"),
+		APNSTopic:             os.Getenv("APNS_TOPIC"),
+		APNSProduction:        os.Getenv("APNS_PRODUCTION") == "true" || os.Getenv("APNS_PRODUCTION") == "1",
+		ReadHeaderTimeout:     5 * time.Second,
 		ReadTimeout:         10 * time.Second,
 		// Streaming responses such as SSE manage their own lifecycle, so an
 		// absolute server write deadline would terminate healthy connections.
