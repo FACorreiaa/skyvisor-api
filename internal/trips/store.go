@@ -79,11 +79,12 @@ func (s *MemoryStore) Delete(_ context.Context, accountID, id string) error {
 }
 
 func newTrip(input domain.CreateTrip, now time.Time) domain.Trip {
-	flights := append([]string(nil), input.Flights...)
+	segments := make([]domain.TripSegment, len(input.Segments))
+	copy(segments, input.Segments)
 	return domain.Trip{
 		ID:        uuid.NewString(),
 		Name:      input.Name,
-		Flights:   flights,
+		Segments:  segments,
 		StartsAt:  input.StartsAt,
 		CreatedAt: now.UTC(),
 	}

@@ -117,7 +117,7 @@ func TestTripsAreScopedToOIDCSubject(t *testing.T) {
 	router.ServeHTTP(create, authenticatedRequest(
 		http.MethodPost,
 		"/v1/trips",
-		`{"name":"Lisbon to London","flights":[" tp 1363 "]}`,
+		`{"name":"Lisbon to London","segments":[{"flight_number":" tp 1363 ","departure_iata":"lis","arrival_iata":"lhr"}]}`,
 		"alice-token",
 	))
 	if create.Code != http.StatusCreated {
@@ -127,8 +127,20 @@ func TestTripsAreScopedToOIDCSubject(t *testing.T) {
 	if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode created trip: %v", err)
 	}
-	if len(created.Flights) != 1 || created.Flights[0] != "TP1363" {
-		t.Fatalf("normalized flights = %#v", created.Flights)
+	if len(created.Segments) != 1 || created.Segments[0].FlightNumber != "TP1363" ||
+		created.Segments[0].DepartureIATA != "LIS" || created.Segments[0].ArrivalIATA != "LHR" {
+		t.Fatalf("normalized segments = %#v", created.Segments)
+	}
+
+	invalid := httptest.NewRecorder()
+	router.ServeHTTP(invalid, authenticatedRequest(
+		http.MethodPost,
+		"/v1/trips",
+		`{"name":"Bad","segments":[{"flight_number":"TP1","departure_iata":"LISBON"}]}`,
+		"alice-token",
+	))
+	if invalid.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid segment status = %d, body = %s", invalid.Code, invalid.Body.String())
 	}
 
 	for _, test := range []struct {

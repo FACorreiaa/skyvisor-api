@@ -25,29 +25,18 @@ func (s *PostgresStore) List(ctx context.Context, accountID string) ([]domain.Tr
 		return nil, ErrInvalidAccount
 	}
 	rows, err := s.pool.Query(ctx, `
-		select
-			t.id::text,
-			t.name,
-			coalesce(
-				array_agg(tf.flight_number order by tf.position)
-					filter (where tf.flight_number is not null),
-				'{}'::text[]
-			),
-			t.starts_at,
-			t.created_at
+		select t.id::text, t.name, t.starts_at, t.created_at
 		from trips t
-		left join trip_flights tf on tf.trip_id = t.id
 		where t.account_id = $1
-		group by t.id
 		order by t.created_at desc, t.id desc
 	`, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("query trips: %w", err)
 	}
 	trips, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.Trip, error) {
-		var trip domain.Trip
+		trip := domain.Trip{Segments: []domain.TripSegment{}}
 		var startsAt *time.Time
-		if err := row.Scan(&trip.ID, &trip.Name, &trip.Flights, &startsAt, &trip.CreatedAt); err != nil {
+		if err := row.Scan(&trip.ID, &trip.Name, &startsAt, &trip.CreatedAt); err != nil {
 			return domain.Trip{}, err
 		}
 		if startsAt != nil {
@@ -57,6 +46,40 @@ func (s *PostgresStore) List(ctx context.Context, accountID string) ([]domain.Tr
 	})
 	if err != nil {
 		return nil, fmt.Errorf("collect trips: %w", err)
+	}
+	if len(trips) == 0 {
+		return trips, nil
+	}
+
+	index := make(map[string]int, len(trips))
+	ids := make([]string, len(trips))
+	for i, trip := range trips {
+		index[trip.ID] = i
+		ids[i] = trip.ID
+	}
+	segmentRows, err := s.pool.Query(ctx, `
+		select trip_id::text, flight_number, departure_iata, arrival_iata,
+			departs_at, arrives_at, booking_reference, notes
+		from trip_segments
+		where trip_id = any($1::uuid[])
+		order by trip_id, position
+	`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("query trip segments: %w", err)
+	}
+	defer segmentRows.Close()
+	for segmentRows.Next() {
+		var tripID string
+		segment, err := scanSegment(segmentRows, &tripID)
+		if err != nil {
+			return nil, fmt.Errorf("scan trip segment: %w", err)
+		}
+		if i, ok := index[tripID]; ok {
+			trips[i].Segments = append(trips[i].Segments, segment)
+		}
+	}
+	if err := segmentRows.Err(); err != nil {
+		return nil, fmt.Errorf("collect trip segments: %w", err)
 	}
 	return trips, nil
 }
@@ -87,13 +110,18 @@ func (s *PostgresStore) Create(ctx context.Context, accountID string, input doma
 	if err != nil {
 		return domain.Trip{}, fmt.Errorf("insert trip: %w", err)
 	}
-	for position, flightNumber := range trip.Flights {
+	for position, segment := range trip.Segments {
 		_, err = tx.Exec(ctx, `
-			insert into trip_flights (trip_id, position, flight_number)
-			values ($1, $2, $3)
-		`, trip.ID, position, flightNumber)
+			insert into trip_segments (
+				trip_id, position, flight_number, departure_iata, arrival_iata,
+				departs_at, arrives_at, booking_reference, notes
+			)
+			values ($1, $2, $3, nullif($4, ''), nullif($5, ''), $6, $7, nullif($8, ''), nullif($9, ''))
+		`, trip.ID, position, segment.FlightNumber, segment.DepartureIATA, segment.ArrivalIATA,
+			nullableTime(segment.DepartsAt), nullableTime(segment.ArrivesAt),
+			segment.BookingReference, segment.Notes)
 		if err != nil {
-			return domain.Trip{}, fmt.Errorf("insert trip flight: %w", err)
+			return domain.Trip{}, fmt.Errorf("insert trip segment: %w", err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -114,6 +142,42 @@ func (s *PostgresStore) Delete(ctx context.Context, accountID, id string) error 
 		return ErrNotFound
 	}
 	return nil
+}
+
+func scanSegment(rows pgx.Rows, tripID *string) (domain.TripSegment, error) {
+	var segment domain.TripSegment
+	var departureIATA, arrivalIATA, bookingReference, notes *string
+	var departsAt, arrivesAt *time.Time
+	if err := rows.Scan(tripID, &segment.FlightNumber, &departureIATA, &arrivalIATA,
+		&departsAt, &arrivesAt, &bookingReference, &notes); err != nil {
+		return domain.TripSegment{}, err
+	}
+	if departureIATA != nil {
+		segment.DepartureIATA = *departureIATA
+	}
+	if arrivalIATA != nil {
+		segment.ArrivalIATA = *arrivalIATA
+	}
+	if bookingReference != nil {
+		segment.BookingReference = *bookingReference
+	}
+	if notes != nil {
+		segment.Notes = *notes
+	}
+	if departsAt != nil {
+		segment.DepartsAt = departsAt.UTC()
+	}
+	if arrivesAt != nil {
+		segment.ArrivesAt = arrivesAt.UTC()
+	}
+	return segment, nil
+}
+
+func nullableTime(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	return &value
 }
 
 var _ Store = (*PostgresStore)(nil)

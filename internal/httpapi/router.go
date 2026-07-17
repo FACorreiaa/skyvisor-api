@@ -278,21 +278,41 @@ func bearerToken(header string) (string, bool) {
 }
 
 var flightNumberPattern = regexp.MustCompile(`^[A-Z0-9]{2,3}[0-9]{1,4}[A-Z]?$`)
+var iataAirportPattern = regexp.MustCompile(`^[A-Z]{3}$`)
 
 func normalizeTrip(input *domain.CreateTrip) error {
 	input.Name = strings.TrimSpace(input.Name)
 	if input.Name == "" || len(input.Name) > 120 {
 		return errors.New("name must contain 1 to 120 characters")
 	}
-	if len(input.Flights) > 20 {
-		return errors.New("a trip may contain at most 20 flights")
+	if len(input.Segments) > 20 {
+		return errors.New("a trip may contain at most 20 segments")
 	}
-	for index, number := range input.Flights {
-		number = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(number), " ", ""))
-		if !flightNumberPattern.MatchString(number) {
-			return errors.New("every flight must use an IATA flight number such as TP1363")
+	for index := range input.Segments {
+		segment := &input.Segments[index]
+		segment.FlightNumber = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(segment.FlightNumber), " ", ""))
+		if !flightNumberPattern.MatchString(segment.FlightNumber) {
+			return errors.New("every segment must use an IATA flight number such as TP1363")
 		}
-		input.Flights[index] = number
+		segment.DepartureIATA = strings.ToUpper(strings.TrimSpace(segment.DepartureIATA))
+		if segment.DepartureIATA != "" && !iataAirportPattern.MatchString(segment.DepartureIATA) {
+			return errors.New("departure airports must use a three-letter IATA code such as LIS")
+		}
+		segment.ArrivalIATA = strings.ToUpper(strings.TrimSpace(segment.ArrivalIATA))
+		if segment.ArrivalIATA != "" && !iataAirportPattern.MatchString(segment.ArrivalIATA) {
+			return errors.New("arrival airports must use a three-letter IATA code such as LHR")
+		}
+		if !segment.DepartsAt.IsZero() && !segment.ArrivesAt.IsZero() && !segment.ArrivesAt.After(segment.DepartsAt) {
+			return errors.New("a segment must arrive after it departs")
+		}
+		segment.BookingReference = strings.ToUpper(strings.TrimSpace(segment.BookingReference))
+		if len(segment.BookingReference) > 32 {
+			return errors.New("booking references may contain at most 32 characters")
+		}
+		segment.Notes = strings.TrimSpace(segment.Notes)
+		if len(segment.Notes) > 500 {
+			return errors.New("segment notes may contain at most 500 characters")
+		}
 	}
 	return nil
 }

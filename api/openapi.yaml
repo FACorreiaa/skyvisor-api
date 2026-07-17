@@ -195,20 +195,45 @@ components:
           type: boolean
         name:
           type: string
+    TripSegment:
+      type: object
+      required: [flight_number]
+      properties:
+        flight_number:
+          type: string
+          pattern: "^[A-Za-z0-9]{2,3}[0-9]{1,4}[A-Za-z]?$"
+        departure_iata:
+          type: string
+          pattern: "^[A-Za-z]{3}$"
+        arrival_iata:
+          type: string
+          pattern: "^[A-Za-z]{3}$"
+        departs_at:
+          type: string
+          format: date-time
+        arrives_at:
+          type: string
+          format: date-time
+        booking_reference:
+          type: string
+          maxLength: 32
+        notes:
+          type: string
+          maxLength: 500
     Trip:
       type: object
-      required: [id, name, flights, created_at]
+      required: [id, name, segments, created_at]
       properties:
         id:
           type: string
           format: uuid
         name:
           type: string
-        flights:
+        segments:
           type: array
           maxItems: 20
           items:
-            type: string
+            $ref: "#/components/schemas/TripSegment"
         starts_at:
           type: [string, "null"]
           format: date-time
@@ -224,12 +249,11 @@ components:
           type: string
           minLength: 1
           maxLength: 120
-        flights:
+        segments:
           type: array
           maxItems: 20
           items:
-            type: string
-            pattern: "^[A-Za-z0-9]{2,3}[0-9]{1,4}[A-Za-z]?$"
+            $ref: "#/components/schemas/TripSegment"
         starts_at:
           type: string
           format: date-time

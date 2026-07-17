@@ -53,10 +53,19 @@ func TestPostgresStoreContract(t *testing.T) {
 	}
 
 	store := NewPostgresStore(pool)
+	departs := time.Date(2026, time.August, 10, 15, 0, 0, 0, time.UTC)
 	created, err := store.Create(ctx, alice.ID, domain.CreateTrip{
-		Name:     "Lisbon to London",
-		Flights:  []string{"TP1363"},
-		StartsAt: time.Date(2026, time.August, 10, 15, 0, 0, 0, time.UTC),
+		Name: "Lisbon to London",
+		Segments: []domain.TripSegment{{
+			FlightNumber:     "TP1363",
+			DepartureIATA:    "LIS",
+			ArrivalIATA:      "LHR",
+			DepartsAt:        departs,
+			ArrivesAt:        departs.Add(2*time.Hour + 45*time.Minute),
+			BookingReference: "ABC123",
+			Notes:            "Window seat requested",
+		}},
+		StartsAt: departs,
 	})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
@@ -69,8 +78,14 @@ func TestPostgresStoreContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List(alice) error = %v", err)
 	}
-	if len(aliceTrips) != 1 || len(aliceTrips[0].Flights) != 1 || aliceTrips[0].Flights[0] != "TP1363" {
+	if len(aliceTrips) != 1 || len(aliceTrips[0].Segments) != 1 {
 		t.Fatalf("List(alice) = %#v", aliceTrips)
+	}
+	segment := aliceTrips[0].Segments[0]
+	if segment.FlightNumber != "TP1363" || segment.DepartureIATA != "LIS" || segment.ArrivalIATA != "LHR" ||
+		!segment.DepartsAt.Equal(departs) || segment.BookingReference != "ABC123" ||
+		segment.Notes != "Window seat requested" {
+		t.Fatalf("List(alice) segment = %#v", segment)
 	}
 	bobTrips, err := store.List(ctx, bob.ID)
 	if err != nil {
