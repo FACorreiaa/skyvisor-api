@@ -2,6 +2,7 @@ package trips
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -82,6 +83,51 @@ func (s *PostgresStore) List(ctx context.Context, accountID string) ([]domain.Tr
 		return nil, fmt.Errorf("collect trip segments: %w", err)
 	}
 	return trips, nil
+}
+
+func (s *PostgresStore) Get(ctx context.Context, accountID, id string) (domain.Trip, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return domain.Trip{}, ErrInvalidAccount
+	}
+	trip := domain.Trip{Segments: []domain.TripSegment{}}
+	var startsAt *time.Time
+	err := s.pool.QueryRow(ctx, `
+		select id::text, name, starts_at, created_at
+		from trips
+		where account_id = $1 and id = $2
+	`, accountID, id).Scan(&trip.ID, &trip.Name, &startsAt, &trip.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Trip{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.Trip{}, fmt.Errorf("get trip: %w", err)
+	}
+	if startsAt != nil {
+		trip.StartsAt = startsAt.UTC()
+	}
+	segmentRows, err := s.pool.Query(ctx, `
+		select trip_id::text, flight_number, departure_iata, arrival_iata,
+			departs_at, arrives_at, booking_reference, notes
+		from trip_segments
+		where trip_id = $1
+		order by position
+	`, id)
+	if err != nil {
+		return domain.Trip{}, fmt.Errorf("query trip segments: %w", err)
+	}
+	defer segmentRows.Close()
+	for segmentRows.Next() {
+		var tripID string
+		segment, err := scanSegment(segmentRows, &tripID)
+		if err != nil {
+			return domain.Trip{}, fmt.Errorf("scan trip segment: %w", err)
+		}
+		trip.Segments = append(trip.Segments, segment)
+	}
+	if err := segmentRows.Err(); err != nil {
+		return domain.Trip{}, fmt.Errorf("collect trip segments: %w", err)
+	}
+	return trip, nil
 }
 
 func (s *PostgresStore) Create(ctx context.Context, accountID string, input domain.CreateTrip) (domain.Trip, error) {

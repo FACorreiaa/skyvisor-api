@@ -15,8 +15,15 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/assistant"
 	"github.com/FACorreiaa/skyvisor-api/internal/auth"
 	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
+	"github.com/FACorreiaa/skyvisor-api/internal/billing"
+	"github.com/FACorreiaa/skyvisor-api/internal/connections"
+	"github.com/FACorreiaa/skyvisor-api/internal/devices"
 	"github.com/FACorreiaa/skyvisor-api/internal/domain"
+	"github.com/FACorreiaa/skyvisor-api/internal/events"
+	"github.com/FACorreiaa/skyvisor-api/internal/notify"
+	"github.com/FACorreiaa/skyvisor-api/internal/shares"
 	"github.com/FACorreiaa/skyvisor-api/internal/trips"
+	"github.com/FACorreiaa/skyvisor-api/internal/watches"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
@@ -26,13 +33,22 @@ type Dependencies struct {
 	Auth      auth.Verifier
 	Accounts  accounts.Store
 	Trips     trips.Store
+	Watches   watches.Store
+	Shares    shares.Store
+	Devices   devices.Store
 	Flights   aviation.Source
 	Assistant assistant.Service
 	Importer  assistant.Importer
+	Hub       *events.Hub
+	Billing   *billing.Service
+	Mailer    notify.Mailer
 	Ready     func(context.Context) error
 }
 
 func New(deps Dependencies) http.Handler {
+	if deps.Hub == nil {
+		deps.Hub = events.NewHub()
+	}
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID, middleware.Recoverer)
 	r.Use(securityHeaders)
@@ -51,18 +67,32 @@ func New(deps Dependencies) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
+	// Stripe webhooks are unauthenticated; signature verification is the gate.
+	r.Post("/v1/billing/webhook", stripeWebhook(deps.Billing, deps.Accounts))
+	// Public pickup page for shared watches (no auth).
+	r.Get("/public/shares/{token}", publicShare(deps.Shares, deps.Flights))
 
 	r.Route("/v1", func(api chi.Router) {
 		api.Use(bearerAuth(deps.Auth))
 		api.Use(resolveAccount(deps.Accounts))
-		api.Get("/me", currentPrincipal())
+		api.Get("/me", meHandler(deps.Watches))
+		api.Patch("/me/preferences", updatePreferences(deps.Accounts, deps.Watches))
 		api.Get("/flights/{number}", flightHandler(deps.Flights))
-		api.Get("/trips", listTrips(deps.Trips))
-		api.Post("/trips", createTrip(deps.Trips))
-		api.Post("/trips/import", importTrip(deps.Importer, deps.Trips))
+		api.Get("/trips", listTrips(deps.Trips, deps.Flights))
+		api.Get("/trips/{id}", getTrip(deps.Trips, deps.Flights))
+		api.Post("/trips", createTrip(deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
+		api.Post("/trips/import", importTrip(deps.Importer, deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
 		api.Delete("/trips/{id}", deleteTrip(deps.Trips))
-		api.Post("/assistant", assistantHandler(deps.Assistant))
-		api.Get("/events", eventStream())
+		api.Get("/watches", listWatchesWithShares(deps.Watches, deps.Shares))
+		api.Post("/watches", createWatch(deps.Watches, deps.Accounts, deps.Flights))
+		api.Delete("/watches/{id}", deleteWatch(deps.Watches))
+		api.Post("/watches/{id}/share", createShare(deps.Shares, deps.Watches))
+		api.Delete("/shares/{token}", revokeShare(deps.Shares))
+		api.Post("/devices", registerDevice(deps.Devices))
+		api.Post("/billing/checkout", createCheckout(deps.Billing, deps.Accounts))
+		api.Post("/billing/dev-activate-pro", devActivatePro(deps.Billing, deps.Accounts))
+		api.Post("/assistant", assistantHandler(deps.Assistant, deps.Trips, deps.Flights))
+		api.Get("/events", eventStream(deps.Hub))
 	})
 	return r
 }
@@ -87,7 +117,7 @@ func flightHandler(source aviation.Source) http.HandlerFunc {
 	}
 }
 
-func listTrips(store trips.Store) http.HandlerFunc {
+func listTrips(store trips.Store, flights aviation.Source) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		account, ok := accounts.FromContext(r.Context())
 		if !ok {
@@ -100,11 +130,76 @@ func listTrips(store trips.Store) http.HandlerFunc {
 			writeError(w, 500, "internal_error", "Unable to list trips")
 			return
 		}
+		enrichAndRisk(r.Context(), items, flights)
 		writeJSON(w, http.StatusOK, map[string]any{"data": items})
 	}
 }
 
-func createTrip(store trips.Store) http.HandlerFunc {
+func getTrip(store trips.Store, flights aviation.Source) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if _, err := uuid.Parse(id); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_trip_id", "Trip ID must be a UUID")
+			return
+		}
+		trip, err := store.Get(r.Context(), account.ID, id)
+		if errors.Is(err, trips.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "trip_not_found", "Trip not found")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "get trip", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to load trip")
+			return
+		}
+		items := []domain.Trip{trip}
+		enrichAndRisk(r.Context(), items, flights)
+		writeJSON(w, http.StatusOK, items[0])
+	}
+}
+
+func enrichAndRisk(ctx context.Context, items []domain.Trip, flights aviation.Source) {
+	enrichTrips(ctx, items, flights)
+	for i := range items {
+		connections.Annotate(&items[i])
+	}
+}
+
+func enrichTrips(ctx context.Context, items []domain.Trip, flights aviation.Source) {
+	if flights == nil || len(items) == 0 {
+		return
+	}
+	cache := make(map[string]*domain.Flight)
+	for i := range items {
+		for j := range items[i].Segments {
+			number := items[i].Segments[j].FlightNumber
+			if number == "" {
+				continue
+			}
+			if cached, ok := cache[number]; ok {
+				items[i].Segments[j].Live = cached
+				continue
+			}
+			lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			flight, err := flights.Flight(lookupCtx, number)
+			cancel()
+			if err != nil {
+				cache[number] = nil
+				continue
+			}
+			copyFlight := flight
+			cache[number] = &copyFlight
+			items[i].Segments[j].Live = &copyFlight
+		}
+	}
+}
+
+func createTrip(store trips.Store, watchStore watches.Store, flights aviation.Source, accountsStore accounts.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		account, ok := accounts.FromContext(r.Context())
 		if !ok {
@@ -125,11 +220,18 @@ func createTrip(store trips.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to create trip")
 			return
 		}
-		writeJSON(w, http.StatusCreated, created)
+		auto := watches.AutoStart(r.Context(), account, created, watchStore, flights)
+		if len(auto.Started) > 0 && accountsStore != nil && account.Plan == domain.PlanFree && !account.ProTrialUsed {
+			_ = accountsStore.MarkProTrialUsed(r.Context(), account.ID)
+		}
+		created.AutoWatches = &auto
+		items := []domain.Trip{created}
+		enrichAndRisk(r.Context(), items, flights)
+		writeJSON(w, http.StatusCreated, items[0])
 	}
 }
 
-func importTrip(importer assistant.Importer, store trips.Store) http.HandlerFunc {
+func importTrip(importer assistant.Importer, store trips.Store, watchStore watches.Store, flights aviation.Source, accountsStore accounts.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if importer == nil {
 			writeError(w, http.StatusServiceUnavailable, "import_unavailable", "Itinerary import is not configured")
@@ -174,7 +276,14 @@ func importTrip(importer assistant.Importer, store trips.Store) http.HandlerFunc
 			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to save the imported trip")
 			return
 		}
-		writeJSON(w, http.StatusCreated, created)
+		auto := watches.AutoStart(r.Context(), account, created, watchStore, flights)
+		if len(auto.Started) > 0 && accountsStore != nil && account.Plan == domain.PlanFree && !account.ProTrialUsed {
+			_ = accountsStore.MarkProTrialUsed(r.Context(), account.ID)
+		}
+		created.AutoWatches = &auto
+		items := []domain.Trip{created}
+		enrichAndRisk(r.Context(), items, flights)
+		writeJSON(w, http.StatusCreated, items[0])
 	}
 }
 
@@ -204,7 +313,7 @@ func deleteTrip(store trips.Store) http.HandlerFunc {
 	}
 }
 
-func assistantHandler(service assistant.Service) http.HandlerFunc {
+func assistantHandler(service assistant.Service, tripStore trips.Store, flights aviation.Source) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {
 			writeError(w, 503, "assistant_unavailable", "Assistant is not configured")
@@ -219,28 +328,80 @@ func assistantHandler(service assistant.Service) http.HandlerFunc {
 			writeError(w, 422, "invalid_question", "Question must contain 1 to 2000 characters")
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		input.TripID = strings.TrimSpace(input.TripID)
+
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
-		answer, err := service.Ask(ctx, input.Question)
+
+		grounded := false
+		var answer string
+		var err error
+		if input.TripID != "" {
+			account, ok := accounts.FromContext(r.Context())
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+				return
+			}
+			if _, parseErr := uuid.Parse(input.TripID); parseErr != nil {
+				writeError(w, http.StatusUnprocessableEntity, "invalid_trip_id", "Trip ID must be a UUID")
+				return
+			}
+			trip, tripErr := tripStore.Get(ctx, account.ID, input.TripID)
+			if errors.Is(tripErr, trips.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "trip_not_found", "Trip not found")
+				return
+			}
+			if tripErr != nil {
+				slog.ErrorContext(r.Context(), "load trip for assistant", "error", tripErr)
+				writeError(w, http.StatusInternalServerError, "internal_error", "Unable to load trip context")
+				return
+			}
+			items := []domain.Trip{trip}
+			enrichAndRisk(ctx, items, flights)
+			tripContext := assistant.BuildTripContext(items[0])
+			answer, err = service.AskGrounded(ctx, input.Question, tripContext)
+			grounded = true
+		} else {
+			answer, err = service.Ask(ctx, input.Question)
+		}
 		if err != nil {
 			slog.ErrorContext(r.Context(), "assistant request", "error", err)
 			writeError(w, 502, "assistant_error", "Assistant is temporarily unavailable")
 			return
 		}
-		writeJSON(w, 200, domain.AssistantResponse{Answer: answer, Model: service.Model()})
+		writeJSON(w, 200, domain.AssistantResponse{
+			Answer:   answer,
+			Model:    service.Model(),
+			TripID:   input.TripID,
+			Grounded: grounded,
+		})
 	}
 }
 
-func eventStream() http.HandlerFunc {
+func eventStream(hub *events.Hub) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			writeError(w, 500, "stream_unsupported", "Streaming is unavailable")
 			return
 		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
+
+		var events <-chan []byte
+		if hub != nil {
+			ch := hub.Subscribe(account.ID)
+			defer hub.Unsubscribe(account.ID, ch)
+			events = ch
+		}
+
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		_, _ = w.Write([]byte("event: ready\ndata: {\"status\":\"connected\"}\n\n"))
@@ -249,30 +410,19 @@ func eventStream() http.HandlerFunc {
 			select {
 			case <-r.Context().Done():
 				return
+			case frame, open := <-events:
+				if !open {
+					return
+				}
+				if _, err := w.Write(frame); err != nil {
+					return
+				}
+				flusher.Flush()
 			case now := <-ticker.C:
 				_, _ = w.Write([]byte("event: heartbeat\ndata: {\"at\":\"" + now.UTC().Format(time.RFC3339) + "\"}\n\n"))
 				flusher.Flush()
 			}
 		}
-	}
-}
-
-func currentPrincipal() http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		principal, ok := auth.PrincipalFromContext(r.Context())
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
-			return
-		}
-		account, ok := accounts.FromContext(r.Context())
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"account":  account,
-			"identity": principal,
-		})
 	}
 }
 
@@ -296,6 +446,11 @@ func resolveAccount(store accounts.Store) func(http.Handler) http.Handler {
 				slog.ErrorContext(r.Context(), "resolve account", "error", err)
 				writeError(w, http.StatusInternalServerError, "internal_error", "Unable to resolve the account")
 				return
+			}
+			if principal.Email != "" {
+				if synced, syncErr := store.SyncEmail(r.Context(), account.ID, principal.Email); syncErr == nil {
+					account = synced
+				}
 			}
 			next.ServeHTTP(w, r.WithContext(accounts.WithAccount(r.Context(), account)))
 		})

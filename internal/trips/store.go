@@ -17,6 +17,7 @@ var ErrInvalidAccount = errors.New("trip account is required")
 
 type Store interface {
 	List(context.Context, string) ([]domain.Trip, error)
+	Get(context.Context, string, string) (domain.Trip, error)
 	Create(context.Context, string, domain.CreateTrip) (domain.Trip, error)
 	Delete(context.Context, string, string) error
 }
@@ -48,6 +49,19 @@ func (s *MemoryStore) List(_ context.Context, accountID string) ([]domain.Trip, 
 		return result[i].CreatedAt.After(result[j].CreatedAt)
 	})
 	return result, nil
+}
+
+func (s *MemoryStore) Get(_ context.Context, accountID, id string) (domain.Trip, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return domain.Trip{}, ErrInvalidAccount
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	trip, ok := s.trips[accountID][id]
+	if !ok {
+		return domain.Trip{}, ErrNotFound
+	}
+	return trip, nil
 }
 
 func (s *MemoryStore) Create(_ context.Context, accountID string, input domain.CreateTrip) (domain.Trip, error) {

@@ -1,0 +1,114 @@
+package watches
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/FACorreiaa/skyvisor-api/internal/accounts"
+	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
+	"github.com/FACorreiaa/skyvisor-api/internal/domain"
+	"github.com/FACorreiaa/skyvisor-api/internal/events"
+	"github.com/FACorreiaa/skyvisor-api/internal/notify"
+)
+
+// Worker polls active watches and publishes change events to the SSE hub
+// and optional email mailer.
+type Worker struct {
+	Store    Store
+	Accounts accounts.Store
+	Flights  aviation.Source
+	Hub      *events.Hub
+	Mailer   notify.Mailer
+	Interval time.Duration
+}
+
+func (w *Worker) Run(ctx context.Context) {
+	if w.Interval <= 0 {
+		w.Interval = 45 * time.Second
+	}
+	ticker := time.NewTicker(w.Interval)
+	defer ticker.Stop()
+
+	w.poll(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.poll(ctx)
+		}
+	}
+}
+
+func (w *Worker) poll(ctx context.Context) {
+	if w.Store == nil || w.Flights == nil {
+		return
+	}
+	items, err := w.Store.ListActive(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "list active watches", "error", err)
+		return
+	}
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		w.refresh(ctx, item)
+	}
+}
+
+func (w *Worker) refresh(ctx context.Context, item ActiveWatch) {
+	lookupCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	flight, err := w.Flights.Flight(lookupCtx, item.FlightNumber)
+	if err != nil {
+		slog.DebugContext(ctx, "watch flight lookup", "flight", item.FlightNumber, "error", err)
+		return
+	}
+	now := time.Now().UTC()
+	flight.UpdatedAt = now
+	if SnapshotEqual(item.Snapshot, &flight) {
+		_ = w.Store.UpdateSnapshot(ctx, item.ID, &flight, "", now)
+		return
+	}
+	eventType := DiffEventType(item.Snapshot, &flight)
+	if err := w.Store.UpdateSnapshot(ctx, item.ID, &flight, eventType, now); err != nil {
+		slog.ErrorContext(ctx, "update watch snapshot", "error", err, "watch_id", item.ID)
+		return
+	}
+	copyFlight := flight
+	event := domain.StreamEvent{
+		Type:      eventType,
+		AccountID: item.AccountID,
+		WatchID:   item.ID,
+		Flight:    &copyFlight,
+		Message:   EventMessage(eventType, flight),
+		At:        now,
+	}
+	if w.Hub != nil {
+		w.Hub.Publish(event)
+	}
+	w.emailAlert(ctx, event)
+}
+
+func (w *Worker) emailAlert(ctx context.Context, event domain.StreamEvent) {
+	if w.Mailer == nil || w.Accounts == nil {
+		return
+	}
+	account, err := w.Accounts.Get(ctx, event.AccountID)
+	if err != nil {
+		slog.DebugContext(ctx, "load account for alert", "error", err)
+		return
+	}
+	if !account.EmailAlerts || account.Email == "" {
+		return
+	}
+	alert := notify.FormatWatchAlert(event)
+	alert.To = account.Email
+	mailCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := w.Mailer.SendAlert(mailCtx, alert); err != nil {
+		slog.ErrorContext(ctx, "send flight alert email", "error", err, "account_id", account.ID)
+	}
+}

@@ -19,6 +19,18 @@ type Config struct {
 	AssistantModel    string
 	OpenRouterAPIKey  string
 	OpenRouterBaseURL string
+	StripeSecretKey   string
+	StripeWebhookSecret string
+	StripePriceID     string
+	StripeSuccessURL  string
+	StripeCancelURL   string
+	BillingDevMode    bool
+	WatchPollInterval time.Duration
+	SMTPHost          string
+	SMTPPort          string
+	SMTPUsername      string
+	SMTPPassword      string
+	SMTPFrom          string
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
@@ -27,15 +39,27 @@ type Config struct {
 
 func Load() (Config, error) {
 	cfg := Config{
-		Address:           value("ADDR", "127.0.0.1:8080"),
-		DatabaseURL:       os.Getenv("DATABASE_URL"),
-		OIDCIssuerURL:     os.Getenv("OIDC_ISSUER_URL"),
-		OIDCAudience:      os.Getenv("OIDC_AUDIENCE"),
-		AviationstackKey:  os.Getenv("AVIATIONSTACK_API_KEY"),
-		GoogleAPIKey:      os.Getenv("GOOGLE_API_KEY"),
-		GenAIModel:        value("GENAI_MODEL", "gemini-2.5-flash"),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
+		Address:             value("ADDR", "127.0.0.1:8080"),
+		DatabaseURL:         os.Getenv("DATABASE_URL"),
+		OIDCIssuerURL:       os.Getenv("OIDC_ISSUER_URL"),
+		OIDCAudience:        os.Getenv("OIDC_AUDIENCE"),
+		AviationstackKey:    os.Getenv("AVIATIONSTACK_API_KEY"),
+		GoogleAPIKey:        os.Getenv("GOOGLE_API_KEY"),
+		GenAIModel:          value("GENAI_MODEL", "gemini-2.5-flash"),
+		StripeSecretKey:     os.Getenv("STRIPE_SECRET_KEY"),
+		StripeWebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"),
+		StripePriceID:       os.Getenv("STRIPE_PRICE_ID"),
+		StripeSuccessURL:    value("STRIPE_SUCCESS_URL", "http://127.0.0.1:6969/watches?upgraded=1"),
+		StripeCancelURL:     value("STRIPE_CANCEL_URL", "http://127.0.0.1:6969/watches?checkout=cancelled"),
+		BillingDevMode:      os.Getenv("BILLING_DEV_MODE") == "true" || os.Getenv("BILLING_DEV_MODE") == "1",
+		WatchPollInterval:   45 * time.Second,
+		SMTPHost:            os.Getenv("SMTP_HOST"),
+		SMTPPort:            value("SMTP_PORT", "587"),
+		SMTPUsername:        os.Getenv("SMTP_USERNAME"),
+		SMTPPassword:        os.Getenv("SMTP_PASSWORD"),
+		SMTPFrom:            os.Getenv("SMTP_FROM"),
+		ReadHeaderTimeout:   5 * time.Second,
+		ReadTimeout:         10 * time.Second,
 		// Streaming responses such as SSE manage their own lifecycle, so an
 		// absolute server write deadline would terminate healthy connections.
 		WriteTimeout: 0,

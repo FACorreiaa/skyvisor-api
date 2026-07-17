@@ -40,6 +40,24 @@ The initial migration in `internal/migrations` should receive the same productio
 
 No client secret is required by this resource server. Browser and mobile client secrets must never be embedded in distributed applications.
 
+## Product surface (Waves 1–3)
+
+- Rich `/v1/flights/{number}` records (gates, delays, baggage, aircraft, live position, **inbound aircraft** when registration is known)
+- `/v1/watches` continuous monitoring with a free-plan soft paywall (1 concurrent watch)
+- **Auto-watch** on trip create/import (fills watches up to the plan limit)
+- Change-detection worker → SSE + **email alerts** (`SMTP_*`, or log-only without SMTP)
+- `PATCH /v1/me/preferences` for `email_alerts`
+- Trip list enrichment + **connection risk** (`connections[]`, segment `connection_risk`)
+- Trip-grounded **disruption assistant** (`POST /v1/assistant` with `trip_id`)
+- **Pickup share links**: `POST /v1/watches/{id}/share`, public `GET /public/shares/{token}`
+- **Push device registration**: `POST /v1/devices` (`ios` | `android` | `web`) for APNs/FCM wiring
+- Entitlements on `/v1/me` plus Stripe Checkout (`STRIPE_*`) or local `BILLING_DEV_MODE=true`
+
+```sh
+# after deploying schema changes
+go run ./cmd/migrate
+```
+
 ## Verify
 
 ```sh

@@ -16,9 +16,15 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/assistant"
 	"github.com/FACorreiaa/skyvisor-api/internal/auth"
 	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
+	"github.com/FACorreiaa/skyvisor-api/internal/billing"
 	"github.com/FACorreiaa/skyvisor-api/internal/config"
+	"github.com/FACorreiaa/skyvisor-api/internal/devices"
+	"github.com/FACorreiaa/skyvisor-api/internal/events"
 	"github.com/FACorreiaa/skyvisor-api/internal/httpapi"
+	"github.com/FACorreiaa/skyvisor-api/internal/notify"
+	"github.com/FACorreiaa/skyvisor-api/internal/shares"
 	"github.com/FACorreiaa/skyvisor-api/internal/trips"
+	"github.com/FACorreiaa/skyvisor-api/internal/watches"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -73,13 +79,39 @@ func run(ctx context.Context) error {
 		slog.Warn("no assistant provider configured; assistant and itinerary import are disabled")
 	}
 
+	hub := events.NewHub()
+	flightSource := aviation.New(cfg.AviationstackKey)
+	accountStore := accounts.NewPostgresStore(pool)
+	watchStore := watches.NewPostgresStore(pool)
+	mailer := notify.New(notify.Config{
+		Host:     cfg.SMTPHost,
+		Port:     cfg.SMTPPort,
+		Username: cfg.SMTPUsername,
+		Password: cfg.SMTPPassword,
+		From:     cfg.SMTPFrom,
+	})
+	billingService := billing.New(billing.Config{
+		SecretKey:     cfg.StripeSecretKey,
+		WebhookSecret: cfg.StripeWebhookSecret,
+		PriceID:       cfg.StripePriceID,
+		SuccessURL:    cfg.StripeSuccessURL,
+		CancelURL:     cfg.StripeCancelURL,
+		DevMode:       cfg.BillingDevMode,
+	})
+
 	handler := httpapi.New(httpapi.Dependencies{
 		Auth:      identity,
-		Accounts:  accounts.NewPostgresStore(pool),
+		Accounts:  accountStore,
 		Trips:     trips.NewPostgresStore(pool),
-		Flights:   aviation.New(cfg.AviationstackKey),
+		Watches:   watchStore,
+		Shares:    shares.NewPostgresStore(pool),
+		Devices:   devices.NewPostgresStore(pool),
+		Flights:   flightSource,
 		Assistant: ai,
 		Importer:  importer,
+		Hub:       hub,
+		Billing:   billingService,
+		Mailer:    mailer,
 		Ready:     pool.Ping,
 	})
 	server := &http.Server{
@@ -95,9 +127,19 @@ func run(ctx context.Context) error {
 		},
 	}
 
+	worker := &watches.Worker{
+		Store:    watchStore,
+		Accounts: accountStore,
+		Flights:  flightSource,
+		Hub:      hub,
+		Mailer:   mailer,
+		Interval: cfg.WatchPollInterval,
+	}
+	go worker.Run(ctx)
+
 	serverErrors := make(chan error, 1)
 	go func() {
-		slog.Info("skyvisor api listening", "address", cfg.Address)
+		slog.Info("skyvisor api listening", "address", cfg.Address, "billing_dev_mode", cfg.BillingDevMode)
 		if serveErr := server.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			serverErrors <- serveErr
 		}

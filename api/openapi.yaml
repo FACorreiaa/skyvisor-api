@@ -144,9 +144,67 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: Trip does not exist for this account
+  /v1/watches:
+    get:
+      operationId: listWatches
+      responses:
+        "200":
+          description: Active flight watches for the account
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      operationId: createWatch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [flight_number]
+              properties:
+                flight_number:
+                  type: string
+                trip_id:
+                  type: string
+                  format: uuid
+      responses:
+        "201":
+          description: Watch created
+        "402":
+          description: Free-plan watch limit reached
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Flight already watched
+  /v1/watches/{id}:
+    delete:
+      operationId: deleteWatch
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Watch stopped
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Watch not found
+  /v1/billing/checkout:
+    post:
+      operationId: createCheckout
+      responses:
+        "200":
+          description: Stripe Checkout session URL
+        "503":
+          description: Stripe is not configured
   /v1/events:
     get:
       operationId: streamEvents
+      description: Authenticated SSE stream. Emits ready, heartbeat, flight.updated, flight.delayed, gate.changed, and flight.cancelled events for the caller's watches.
       responses:
         "200":
           description: Authenticated Server-Sent Events stream
@@ -201,7 +259,7 @@ components:
   schemas:
     Account:
       type: object
-      required: [id, created_at]
+      required: [id, created_at, plan, watch_limit]
       description: Internal SkyVisor account. Stable across identity providers.
       properties:
         id:
@@ -210,6 +268,14 @@ components:
         created_at:
           type: string
           format: date-time
+        plan:
+          type: string
+          enum: [free, pro]
+        watch_limit:
+          type: integer
+          description: Concurrent active watches; -1 means unlimited
+        pro_trial_used:
+          type: boolean
     Principal:
       type: object
       required: [issuer, subject]

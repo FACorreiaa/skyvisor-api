@@ -50,6 +50,17 @@ func (c *OpenAICompatible) Ask(ctx context.Context, question string) (string, er
 	})
 }
 
+func (c *OpenAICompatible) AskGrounded(ctx context.Context, question, tripContext string) (string, error) {
+	return c.complete(ctx, chatRequest{
+		Model: c.model,
+		Messages: []chatMessage{
+			{Role: "system", Content: groundedSystemPrompt},
+			{Role: "user", Content: "Trip facts:\n" + tripContext + "\n\nTraveler question:\n" + question},
+		},
+		Temperature: 0.2,
+	})
+}
+
 func (c *OpenAICompatible) ExtractItinerary(ctx context.Context, text string) (Itinerary, error) {
 	answer, err := c.complete(ctx, chatRequest{
 		Model: c.model,

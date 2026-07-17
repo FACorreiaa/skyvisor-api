@@ -1,0 +1,164 @@
+package httpapi
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/FACorreiaa/skyvisor-api/internal/accounts"
+	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
+	"github.com/FACorreiaa/skyvisor-api/internal/domain"
+	"github.com/FACorreiaa/skyvisor-api/internal/shares"
+	"github.com/FACorreiaa/skyvisor-api/internal/watches"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+)
+
+func listWatches(store watches.Store) http.HandlerFunc {
+	return listWatchesWithShares(store, nil)
+}
+
+func listWatchesWithShares(store watches.Store, shareStore shares.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if store == nil {
+			writeError(w, http.StatusServiceUnavailable, "watches_unavailable", "Watches are not configured")
+			return
+		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		items, err := store.List(r.Context(), account.ID)
+		if err != nil {
+			slog.ErrorContext(r.Context(), "list watches", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to list watches")
+			return
+		}
+		if items == nil {
+			items = []domain.Watch{}
+		}
+		if shareStore != nil {
+			for i := range items {
+				if link, linkErr := shareStore.GetByWatch(r.Context(), account.ID, items[i].ID); linkErr == nil {
+					copyLink := link
+					items[i].Share = &copyLink
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": items})
+	}
+}
+
+func createWatch(store watches.Store, accountsStore accounts.Store, flights aviation.Source) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if store == nil {
+			writeError(w, http.StatusServiceUnavailable, "watches_unavailable", "Watches are not configured")
+			return
+		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		var input domain.CreateWatch
+		if err := decodeJSON(w, r, &input); err != nil {
+			return
+		}
+		input.FlightNumber = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(input.FlightNumber), " ", ""))
+		if !flightNumberPattern.MatchString(input.FlightNumber) {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_flight", "Use an IATA flight number such as TP1363")
+			return
+		}
+		input.TripID = strings.TrimSpace(input.TripID)
+		if input.TripID != "" {
+			if _, err := uuid.Parse(input.TripID); err != nil {
+				writeError(w, http.StatusUnprocessableEntity, "invalid_trip_id", "Trip ID must be a UUID")
+				return
+			}
+		}
+
+		active, err := store.CountActive(r.Context(), account.ID)
+		if err != nil {
+			slog.ErrorContext(r.Context(), "count watches", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to create watch")
+			return
+		}
+		entitlements := account.Entitlements(active)
+		if !entitlements.CanCreateWatch {
+			writeJSON(w, http.StatusPaymentRequired, map[string]any{
+				"error": map[string]string{
+					"code":    "watch_limit_reached",
+					"message": "Free accounts can watch one flight at a time. Upgrade to Pro for unlimited watches.",
+				},
+				"entitlements": entitlements,
+			})
+			return
+		}
+
+		var flight *domain.Flight
+		if flights != nil {
+			lookedUp, flightErr := flights.Flight(r.Context(), input.FlightNumber)
+			switch {
+			case flightErr == nil:
+				copyFlight := lookedUp
+				flight = &copyFlight
+			case errors.Is(flightErr, aviation.ErrNotFound):
+				// Allow watching a future flight number even if provider has no row yet.
+			case errors.Is(flightErr, aviation.ErrUnavailable):
+				// Provider optional for create; worker will enrich later.
+			default:
+				slog.WarnContext(r.Context(), "watch initial flight lookup", "error", flightErr)
+			}
+		}
+
+		created, err := store.Create(r.Context(), account.ID, input, flight)
+		if errors.Is(err, watches.ErrAlreadyWatching) {
+			writeError(w, http.StatusConflict, "already_watching", "That flight is already on your watch list")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "create watch", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to create watch")
+			return
+		}
+
+		// Soft trial: first free-plan watch marks the trial as used so the
+		// second concurrent watch is the paywall moment.
+		if account.Plan == domain.PlanFree && !account.ProTrialUsed && accountsStore != nil {
+			_ = accountsStore.MarkProTrialUsed(r.Context(), account.ID)
+		}
+		writeJSON(w, http.StatusCreated, created)
+	}
+}
+
+func deleteWatch(store watches.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if store == nil {
+			writeError(w, http.StatusServiceUnavailable, "watches_unavailable", "Watches are not configured")
+			return
+		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if _, err := uuid.Parse(id); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_watch_id", "Watch ID must be a UUID")
+			return
+		}
+		err := store.Delete(r.Context(), account.ID, id)
+		if errors.Is(err, watches.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "watch_not_found", "Watch not found")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "delete watch", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to delete watch")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}

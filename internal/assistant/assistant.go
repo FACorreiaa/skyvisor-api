@@ -12,6 +12,9 @@ var ErrUnavailable = errors.New("assistant is not configured")
 
 type Service interface {
 	Ask(context.Context, string) (string, error)
+	// AskGrounded answers a question with an explicit trip fact block. The
+	// model must not invent status outside that block.
+	AskGrounded(ctx context.Context, question, tripContext string) (string, error)
 	Model() string
 }
 
@@ -34,8 +37,17 @@ func NewGemini(ctx context.Context, apiKey, model string) (*Gemini, error) {
 func (g *Gemini) Model() string { return g.model }
 
 func (g *Gemini) Ask(ctx context.Context, question string) (string, error) {
-	result, err := g.client.Models.GenerateContent(ctx, g.model, genai.Text(question), &genai.GenerateContentConfig{
-		SystemInstruction: genai.NewContentFromText("You are SkyVisor, a concise travel assistant. Never invent live flight status. Clearly distinguish general guidance from provider data.", genai.RoleUser),
+	return g.generate(ctx, "You are SkyVisor, a concise travel assistant. Never invent live flight status. Clearly distinguish general guidance from provider data.", question)
+}
+
+func (g *Gemini) AskGrounded(ctx context.Context, question, tripContext string) (string, error) {
+	user := "Trip facts:\n" + tripContext + "\n\nTraveler question:\n" + question
+	return g.generate(ctx, groundedSystemPrompt, user)
+}
+
+func (g *Gemini) generate(ctx context.Context, system, user string) (string, error) {
+	result, err := g.client.Models.GenerateContent(ctx, g.model, genai.Text(user), &genai.GenerateContentConfig{
+		SystemInstruction: genai.NewContentFromText(system, genai.RoleUser),
 		Temperature:       ptr(float32(0.3)),
 	})
 	if err != nil {

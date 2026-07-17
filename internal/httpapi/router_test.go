@@ -15,8 +15,12 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/assistant"
 	"github.com/FACorreiaa/skyvisor-api/internal/auth"
 	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
+	"github.com/FACorreiaa/skyvisor-api/internal/billing"
+	"github.com/FACorreiaa/skyvisor-api/internal/devices"
 	"github.com/FACorreiaa/skyvisor-api/internal/domain"
+	"github.com/FACorreiaa/skyvisor-api/internal/shares"
 	"github.com/FACorreiaa/skyvisor-api/internal/trips"
+	"github.com/FACorreiaa/skyvisor-api/internal/watches"
 )
 
 type fakeVerifier struct{}
@@ -51,12 +55,31 @@ func (fakeImporter) ExtractItinerary(_ context.Context, text string) (assistant.
 }
 
 func testRouter() http.Handler {
+	return testRouterWithFlights(aviation.StaticSource{
+		Flights: map[string]domain.Flight{
+			"TP1363": {
+				Number:        "TP1363",
+				Status:        "scheduled",
+				Airline:       "TAP",
+				DepartureIATA: "LIS",
+				ArrivalIATA:   "LHR",
+				DepartureGate: "A12",
+			},
+		},
+	})
+}
+
+func testRouterWithFlights(flights aviation.Source) http.Handler {
 	return New(Dependencies{
 		Auth:     fakeVerifier{},
 		Accounts: accounts.NewMemoryStore(),
 		Trips:    trips.NewMemoryStore(),
-		Flights:  aviation.New(""),
+		Watches:  watches.NewMemoryStore(),
+		Shares:   shares.NewMemoryStore(),
+		Devices:  devices.NewMemoryStore(),
+		Flights:  flights,
 		Importer: fakeImporter{},
+		Billing:  billing.New(billing.Config{DevMode: true}),
 		Ready:    func(context.Context) error { return nil },
 	})
 }
@@ -258,6 +281,7 @@ func TestReadinessFailure(t *testing.T) {
 		Auth:     fakeVerifier{},
 		Accounts: accounts.NewMemoryStore(),
 		Trips:    trips.NewMemoryStore(),
+		Watches:  watches.NewMemoryStore(),
 		Flights:  aviation.New(""),
 		Ready:    func(context.Context) error { return errors.New("database unavailable") },
 	})
@@ -265,5 +289,189 @@ func TestReadinessFailure(t *testing.T) {
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("readiness status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestWatchesAndSoftPaywall(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	create := httptest.NewRecorder()
+	router.ServeHTTP(create, authenticatedRequest(
+		http.MethodPost,
+		"/v1/watches",
+		`{"flight_number":"tp1363"}`,
+		"alice-token",
+	))
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create watch status = %d, body = %s", create.Code, create.Body.String())
+	}
+	var first domain.Watch
+	if err := json.Unmarshal(create.Body.Bytes(), &first); err != nil {
+		t.Fatalf("decode watch: %v", err)
+	}
+	if first.FlightNumber != "TP1363" || first.Flight == nil || first.Flight.DepartureGate != "A12" {
+		t.Fatalf("created watch = %#v", first)
+	}
+
+	second := httptest.NewRecorder()
+	router.ServeHTTP(second, authenticatedRequest(
+		http.MethodPost,
+		"/v1/watches",
+		`{"flight_number":"BA492"}`,
+		"alice-token",
+	))
+	if second.Code != http.StatusPaymentRequired {
+		t.Fatalf("second watch status = %d, body = %s", second.Code, second.Body.String())
+	}
+
+	upgrade := httptest.NewRecorder()
+	router.ServeHTTP(upgrade, authenticatedRequest(http.MethodPost, "/v1/billing/dev-activate-pro", "", "alice-token"))
+	if upgrade.Code != http.StatusOK {
+		t.Fatalf("dev upgrade status = %d, body = %s", upgrade.Code, upgrade.Body.String())
+	}
+
+	allowed := httptest.NewRecorder()
+	router.ServeHTTP(allowed, authenticatedRequest(
+		http.MethodPost,
+		"/v1/watches",
+		`{"flight_number":"BA492"}`,
+		"alice-token",
+	))
+	if allowed.Code != http.StatusCreated {
+		t.Fatalf("pro second watch status = %d, body = %s", allowed.Code, allowed.Body.String())
+	}
+
+	list := httptest.NewRecorder()
+	router.ServeHTTP(list, authenticatedRequest(http.MethodGet, "/v1/watches", "", "alice-token"))
+	if list.Code != http.StatusOK {
+		t.Fatalf("list watches status = %d", list.Code)
+	}
+	var payload struct {
+		Data []domain.Watch `json:"data"`
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(payload.Data) != 2 {
+		t.Fatalf("watch count = %d, want 2", len(payload.Data))
+	}
+
+	me := httptest.NewRecorder()
+	router.ServeHTTP(me, authenticatedRequest(http.MethodGet, "/v1/me", "", "alice-token"))
+	if me.Code != http.StatusOK {
+		t.Fatalf("me status = %d", me.Code)
+	}
+	if !strings.Contains(me.Body.String(), `"plan":"pro"`) {
+		t.Fatalf("me body missing pro plan: %s", me.Body.String())
+	}
+}
+
+func TestImportTripUnavailableStillHasWatchesNilSafe(t *testing.T) {
+	t.Parallel()
+	unavailable := New(Dependencies{
+		Auth:     fakeVerifier{},
+		Accounts: accounts.NewMemoryStore(),
+		Trips:    trips.NewMemoryStore(),
+		Watches:  watches.NewMemoryStore(),
+		Flights:  aviation.New(""),
+		Ready:    func(context.Context) error { return nil },
+	})
+	disabled := httptest.NewRecorder()
+	unavailable.ServeHTTP(disabled, authenticatedRequest(http.MethodPost, "/v1/trips/import", `{"text":"TP1363"}`, "alice-token"))
+	if disabled.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disabled import status = %d", disabled.Code)
+	}
+}
+
+func TestTripAutoWatchAndConnectionRisk(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	create := httptest.NewRecorder()
+	router.ServeHTTP(create, authenticatedRequest(
+		http.MethodPost,
+		"/v1/trips",
+		`{"name":"Multi","segments":[
+			{"flight_number":"TP1363","departure_iata":"LIS","arrival_iata":"LHR","departs_at":"2026-08-10T10:00:00Z","arrives_at":"2026-08-10T12:00:00Z"},
+			{"flight_number":"BA492","departure_iata":"LHR","arrival_iata":"CDG","departs_at":"2026-08-10T12:40:00Z","arrives_at":"2026-08-10T14:00:00Z"}
+		]}`,
+		"alice-token",
+	))
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body=%s", create.Code, create.Body.String())
+	}
+	var trip domain.Trip
+	if err := json.Unmarshal(create.Body.Bytes(), &trip); err != nil {
+		t.Fatalf("decode trip: %v", err)
+	}
+	if trip.AutoWatches == nil || len(trip.AutoWatches.Started) != 1 || trip.AutoWatches.Started[0] != "TP1363" {
+		t.Fatalf("auto watches = %#v", trip.AutoWatches)
+	}
+	if len(trip.AutoWatches.Skipped) != 1 || trip.AutoWatches.Skipped[0].Reason != "watch_limit_reached" {
+		t.Fatalf("skipped = %#v", trip.AutoWatches.Skipped)
+	}
+	if len(trip.Connections) != 1 || trip.Connections[0].Risk != domain.RiskMissLikely {
+		t.Fatalf("connections = %#v", trip.Connections)
+	}
+
+	prefs := httptest.NewRecorder()
+	router.ServeHTTP(prefs, authenticatedRequest(
+		http.MethodPatch,
+		"/v1/me/preferences",
+		`{"email_alerts":false}`,
+		"alice-token",
+	))
+	if prefs.Code != http.StatusOK {
+		t.Fatalf("preferences status = %d body=%s", prefs.Code, prefs.Body.String())
+	}
+	if !strings.Contains(prefs.Body.String(), `"email_alerts":false`) {
+		t.Fatalf("preferences body = %s", prefs.Body.String())
+	}
+}
+
+func TestShareLinkAndDeviceRegistration(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	createWatch := httptest.NewRecorder()
+	router.ServeHTTP(createWatch, authenticatedRequest(
+		http.MethodPost, "/v1/watches", `{"flight_number":"TP1363"}`, "alice-token",
+	))
+	if createWatch.Code != http.StatusCreated {
+		t.Fatalf("create watch = %d %s", createWatch.Code, createWatch.Body.String())
+	}
+	var watch domain.Watch
+	if err := json.Unmarshal(createWatch.Body.Bytes(), &watch); err != nil {
+		t.Fatalf("decode watch: %v", err)
+	}
+
+	share := httptest.NewRecorder()
+	router.ServeHTTP(share, authenticatedRequest(
+		http.MethodPost, "/v1/watches/"+watch.ID+"/share", `{"label":"Pickup"}`, "alice-token",
+	))
+	if share.Code != http.StatusCreated {
+		t.Fatalf("create share = %d %s", share.Code, share.Body.String())
+	}
+	var link domain.ShareLink
+	if err := json.Unmarshal(share.Body.Bytes(), &link); err != nil || link.Token == "" {
+		t.Fatalf("share link = %#v err=%v", link, err)
+	}
+
+	public := httptest.NewRecorder()
+	router.ServeHTTP(public, httptest.NewRequest(http.MethodGet, "/public/shares/"+link.Token, nil))
+	if public.Code != http.StatusOK {
+		t.Fatalf("public share = %d %s", public.Code, public.Body.String())
+	}
+	if !strings.Contains(public.Body.String(), "TP1363") {
+		t.Fatalf("public share body = %s", public.Body.String())
+	}
+
+	device := httptest.NewRecorder()
+	router.ServeHTTP(device, authenticatedRequest(
+		http.MethodPost, "/v1/devices", `{"platform":"ios","token":"device-token-1"}`, "alice-token",
+	))
+	if device.Code != http.StatusCreated {
+		t.Fatalf("register device = %d %s", device.Code, device.Body.String())
 	}
 }
