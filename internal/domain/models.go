@@ -42,6 +42,10 @@ type AssistantRequest struct {
 	Question string `json:"question"`
 }
 
+type ImportTripRequest struct {
+	Text string `json:"text"`
+}
+
 type AssistantResponse struct {
 	Answer string `json:"answer"`
 	Model  string `json:"model"`

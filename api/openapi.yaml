@@ -96,6 +96,37 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "422":
           description: Trip input is invalid
+  /v1/trips/import:
+    post:
+      operationId: importTrip
+      description: Extract an itinerary from pasted booking text and create a trip from it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 20000
+      responses:
+        "201":
+          description: Trip created from the extracted itinerary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trip"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: No itinerary found or the extraction is invalid
+        "502":
+          description: The extraction provider failed
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/trips/{id}:
     delete:
       operationId: deleteTrip

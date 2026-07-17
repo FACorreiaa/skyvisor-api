@@ -28,6 +28,7 @@ type Dependencies struct {
 	Trips     trips.Store
 	Flights   aviation.Source
 	Assistant assistant.Service
+	Importer  assistant.Importer
 	Ready     func(context.Context) error
 }
 
@@ -58,6 +59,7 @@ func New(deps Dependencies) http.Handler {
 		api.Get("/flights/{number}", flightHandler(deps.Flights))
 		api.Get("/trips", listTrips(deps.Trips))
 		api.Post("/trips", createTrip(deps.Trips))
+		api.Post("/trips/import", importTrip(deps.Importer, deps.Trips))
 		api.Delete("/trips/{id}", deleteTrip(deps.Trips))
 		api.Post("/assistant", assistantHandler(deps.Assistant))
 		api.Get("/events", eventStream())
@@ -121,6 +123,55 @@ func createTrip(store trips.Store) http.HandlerFunc {
 		if err != nil {
 			slog.ErrorContext(r.Context(), "create trip", "error", err)
 			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to create trip")
+			return
+		}
+		writeJSON(w, http.StatusCreated, created)
+	}
+}
+
+func importTrip(importer assistant.Importer, store trips.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if importer == nil {
+			writeError(w, http.StatusServiceUnavailable, "import_unavailable", "Itinerary import is not configured")
+			return
+		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		var request domain.ImportTripRequest
+		if err := decodeJSON(w, r, &request); err != nil {
+			return
+		}
+		request.Text = strings.TrimSpace(request.Text)
+		if request.Text == "" || len(request.Text) > 20000 {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_text", "Provide the booking text, at most 20000 characters")
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		defer cancel()
+		itinerary, err := importer.ExtractItinerary(ctx, request.Text)
+		if errors.Is(err, assistant.ErrNoItinerary) {
+			writeError(w, http.StatusUnprocessableEntity, "no_itinerary", "No flights were found in the provided text")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "extract itinerary", "error", err)
+			writeError(w, http.StatusBadGateway, "import_error", "Itinerary import is temporarily unavailable")
+			return
+		}
+
+		input := itinerary.ToCreateTrip()
+		if err := normalizeTrip(&input); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_itinerary", "The extracted itinerary is invalid: "+err.Error())
+			return
+		}
+		created, err := store.Create(r.Context(), account.ID, input)
+		if err != nil {
+			slog.ErrorContext(r.Context(), "create imported trip", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to save the imported trip")
 			return
 		}
 		writeJSON(w, http.StatusCreated, created)

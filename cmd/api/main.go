@@ -55,11 +55,22 @@ func run(ctx context.Context) error {
 	}
 
 	var ai assistant.Service
-	if cfg.GoogleAPIKey != "" {
-		ai, err = assistant.NewGemini(startupCtx, cfg.GoogleAPIKey, cfg.GenAIModel)
+	var importer assistant.Importer
+	switch cfg.AssistantProvider {
+	case "gemini":
+		gemini, err := assistant.NewGemini(startupCtx, cfg.GoogleAPIKey, cfg.AssistantModel)
 		if err != nil {
 			return fmt.Errorf("initialize assistant: %w", err)
 		}
+		ai, importer = gemini, gemini
+	case "openrouter":
+		openRouter, err := assistant.NewOpenAICompatible(cfg.OpenRouterBaseURL, cfg.OpenRouterAPIKey, cfg.AssistantModel)
+		if err != nil {
+			return fmt.Errorf("initialize assistant: %w", err)
+		}
+		ai, importer = openRouter, openRouter
+	default:
+		slog.Warn("no assistant provider configured; assistant and itinerary import are disabled")
 	}
 
 	handler := httpapi.New(httpapi.Dependencies{
@@ -68,6 +79,7 @@ func run(ctx context.Context) error {
 		Trips:     trips.NewPostgresStore(pool),
 		Flights:   aviation.New(cfg.AviationstackKey),
 		Assistant: ai,
+		Importer:  importer,
 		Ready:     pool.Ping,
 	})
 	server := &http.Server{

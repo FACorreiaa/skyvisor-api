@@ -15,6 +15,10 @@ type Config struct {
 	AviationstackKey  string
 	GoogleAPIKey      string
 	GenAIModel        string
+	AssistantProvider string // "gemini", "openrouter", or "" when disabled
+	AssistantModel    string
+	OpenRouterAPIKey  string
+	OpenRouterBaseURL string
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
@@ -50,7 +54,45 @@ func Load() (Config, error) {
 	if cfg.OIDCAudience == "" {
 		return Config{}, errors.New("OIDC_AUDIENCE is required")
 	}
+	if err := resolveAssistant(&cfg); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+// resolveAssistant picks the AI provider. Explicit ASSISTANT_PROVIDER wins;
+// otherwise the provider whose API key is present is used (OpenRouter first).
+func resolveAssistant(cfg *Config) error {
+	cfg.OpenRouterAPIKey = os.Getenv("OPENROUTER_API_KEY")
+	cfg.OpenRouterBaseURL = value("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+
+	provider := os.Getenv("ASSISTANT_PROVIDER")
+	if provider == "" {
+		switch {
+		case cfg.OpenRouterAPIKey != "":
+			provider = "openrouter"
+		case cfg.GoogleAPIKey != "":
+			provider = "gemini"
+		default:
+			return nil
+		}
+	}
+	switch provider {
+	case "gemini":
+		if cfg.GoogleAPIKey == "" {
+			return errors.New("ASSISTANT_PROVIDER=gemini requires GOOGLE_API_KEY")
+		}
+		cfg.AssistantModel = value("ASSISTANT_MODEL", cfg.GenAIModel)
+	case "openrouter":
+		if cfg.OpenRouterAPIKey == "" {
+			return errors.New("ASSISTANT_PROVIDER=openrouter requires OPENROUTER_API_KEY")
+		}
+		cfg.AssistantModel = value("ASSISTANT_MODEL", "google/gemini-2.5-flash")
+	default:
+		return errors.New("ASSISTANT_PROVIDER must be gemini or openrouter")
+	}
+	cfg.AssistantProvider = provider
+	return nil
 }
 
 func value(key, fallback string) string {

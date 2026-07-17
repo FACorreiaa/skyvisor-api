@@ -48,4 +48,19 @@ func (g *Gemini) Ask(ctx context.Context, question string) (string, error) {
 	return answer, nil
 }
 
+func (g *Gemini) ExtractItinerary(ctx context.Context, text string) (Itinerary, error) {
+	result, err := g.client.Models.GenerateContent(ctx, g.model, genai.Text(text), &genai.GenerateContentConfig{
+		SystemInstruction: genai.NewContentFromText(itineraryPrompt, genai.RoleUser),
+		Temperature:       ptr(float32(0)),
+		ResponseMIMEType:  "application/json",
+	})
+	if err != nil {
+		return Itinerary{}, err
+	}
+	return ParseItinerary(result.Text())
+}
+
 func ptr[T any](value T) *T { return &value }
+
+var _ Service = (*Gemini)(nil)
+var _ Importer = (*Gemini)(nil)

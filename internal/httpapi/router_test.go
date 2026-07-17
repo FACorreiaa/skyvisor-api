@@ -9,7 +9,10 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"strings"
+
 	"github.com/FACorreiaa/skyvisor-api/internal/accounts"
+	"github.com/FACorreiaa/skyvisor-api/internal/assistant"
 	"github.com/FACorreiaa/skyvisor-api/internal/auth"
 	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
 	"github.com/FACorreiaa/skyvisor-api/internal/domain"
@@ -29,12 +32,31 @@ func (fakeVerifier) Verify(_ context.Context, token string) (auth.Principal, err
 	}
 }
 
+type fakeImporter struct{}
+
+func (fakeImporter) ExtractItinerary(_ context.Context, text string) (assistant.Itinerary, error) {
+	if !strings.Contains(text, "TP1363") {
+		return assistant.Itinerary{}, assistant.ErrNoItinerary
+	}
+	return assistant.Itinerary{
+		Name: "Lisbon to London",
+		Segments: []assistant.ItinerarySegment{{
+			FlightNumber:     "tp1363",
+			DepartureIATA:    "lis",
+			ArrivalIATA:      "lhr",
+			DepartsAt:        "2026-08-10T15:00:00+01:00",
+			BookingReference: "abc123",
+		}},
+	}, nil
+}
+
 func testRouter() http.Handler {
 	return New(Dependencies{
 		Auth:     fakeVerifier{},
 		Accounts: accounts.NewMemoryStore(),
 		Trips:    trips.NewMemoryStore(),
 		Flights:  aviation.New(""),
+		Importer: fakeImporter{},
 		Ready:    func(context.Context) error { return nil },
 	})
 }
@@ -173,6 +195,60 @@ func TestTripsAreScopedToOIDCSubject(t *testing.T) {
 	router.ServeHTTP(deleteOtherOwner, authenticatedRequest(http.MethodDelete, "/v1/trips/"+created.ID, "", "bob-token"))
 	if deleteOtherOwner.Code != http.StatusNotFound {
 		t.Fatalf("other-owner delete status = %d, want %d", deleteOtherOwner.Code, http.StatusNotFound)
+	}
+}
+
+func TestImportTrip(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	imported := httptest.NewRecorder()
+	router.ServeHTTP(imported, authenticatedRequest(
+		http.MethodPost,
+		"/v1/trips/import",
+		`{"text":"Booking ABC123: flight TP1363 Lisbon to London on 10 Aug"}`,
+		"alice-token",
+	))
+	if imported.Code != http.StatusCreated {
+		t.Fatalf("import status = %d, body = %s", imported.Code, imported.Body.String())
+	}
+	var created domain.Trip
+	if err := json.Unmarshal(imported.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode imported trip: %v", err)
+	}
+	if len(created.Segments) != 1 || created.Segments[0].FlightNumber != "TP1363" ||
+		created.Segments[0].DepartureIATA != "LIS" || created.Segments[0].BookingReference != "ABC123" {
+		t.Fatalf("imported segments = %#v", created.Segments)
+	}
+
+	noFlights := httptest.NewRecorder()
+	router.ServeHTTP(noFlights, authenticatedRequest(
+		http.MethodPost,
+		"/v1/trips/import",
+		`{"text":"Dinner reservation for two at 8pm"}`,
+		"alice-token",
+	))
+	if noFlights.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("no-flights import status = %d, body = %s", noFlights.Code, noFlights.Body.String())
+	}
+
+	blank := httptest.NewRecorder()
+	router.ServeHTTP(blank, authenticatedRequest(http.MethodPost, "/v1/trips/import", `{"text":"  "}`, "alice-token"))
+	if blank.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("blank import status = %d", blank.Code)
+	}
+
+	unavailable := New(Dependencies{
+		Auth:     fakeVerifier{},
+		Accounts: accounts.NewMemoryStore(),
+		Trips:    trips.NewMemoryStore(),
+		Flights:  aviation.New(""),
+		Ready:    func(context.Context) error { return nil },
+	})
+	disabled := httptest.NewRecorder()
+	unavailable.ServeHTTP(disabled, authenticatedRequest(http.MethodPost, "/v1/trips/import", `{"text":"TP1363"}`, "alice-token"))
+	if disabled.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disabled import status = %d", disabled.Code)
 	}
 }
 
