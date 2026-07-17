@@ -1,0 +1,58 @@
+# SkyVisor API
+
+Production-oriented Go API for SkyVisor web, native, and MCP clients. It uses Chi, PostgreSQL with pgx, OIDC discovery and JWT validation, Server-Sent Events, an Aviationstack adapter, and an optional Google GenAI assistant.
+
+## Identity boundary
+
+Every `/v1` route requires an OIDC JWT in `Authorization: Bearer <token>`. At startup the API discovers the configured issuer and builds a verifier that validates the signature, issuer, audience, and expiry. The stable `sub` claim becomes the trip owner key; clients cannot choose or override it.
+
+Configure:
+
+```sh
+OIDC_ISSUER_URL=https://identity.example.com
+OIDC_AUDIENCE=https://api.skyvisor.app
+```
+
+The provider must publish a standard discovery document and JWKS. Give the API an access token intended for `OIDC_AUDIENCE`, not a refresh token. `/v1/me` returns the verified principal for integration diagnostics without returning the source token.
+
+## PostgreSQL boundary
+
+Trips and ordered flight references are durable and scoped by OIDC subject. PostgreSQL queries are parameterized and context-aware; multi-row writes use a transaction. `/readyz` checks the pool with a bounded deadline while `/healthz` remains a process liveness check.
+
+Migrations are embedded in the dedicated command but never run during API startup:
+
+```sh
+cp .env.example .env
+export DATABASE_URL='postgres://skyvisor:password@127.0.0.1:5432/skyvisor?sslmode=disable'
+go run ./cmd/migrate
+go run ./cmd/api
+```
+
+The initial migration in `internal/migrations` should receive the same production DBA review as any schema change. Use `sslmode=verify-full` with a trusted root certificate outside local development.
+
+## OIDC rollout
+
+1. Register one API/resource audience in the selected OIDC provider.
+2. Register web, iOS, and Android as public clients using Authorization Code with PKCE.
+3. Put `OIDC_ISSUER_URL`, `OIDC_AUDIENCE`, and `DATABASE_URL` in the encrypted `skyvisor-runtime` deployment secret.
+4. Run `skyvisor-migrate` as a deployment job before the API rollout.
+5. Verify `/healthz`, `/readyz`, and `/v1/me`, then test two separate subjects for trip isolation.
+
+No client secret is required by this resource server. Browser and mobile client secrets must never be embedded in distributed applications.
+
+## Verify
+
+```sh
+go test -race ./...
+go vet ./...
+go build ./cmd/...
+```
+
+Database contract tests use a disposable PostgreSQL database and are separated with a build tag:
+
+```sh
+export TEST_DATABASE_URL='postgres://skyvisor:password@127.0.0.1:5432/skyvisor_test?sslmode=disable'
+go test -race -tags=integration ./internal/trips
+```
+
+CI runs unit tests, the migration command, PostgreSQL integration tests, vet, binary builds, and the container build.

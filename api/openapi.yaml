@@ -1,0 +1,247 @@
+openapi: 3.1.0
+info:
+  title: SkyVisor API
+  version: 0.2.0
+  description: OIDC-authenticated travel and flight API.
+servers:
+  - url: https://api.skyvisor.app
+security:
+  - oidcBearer: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      security: []
+      responses:
+        "200":
+          description: Process is alive
+  /readyz:
+    get:
+      operationId: readiness
+      security: []
+      responses:
+        "200":
+          description: PostgreSQL is reachable
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/me:
+    get:
+      operationId: currentPrincipal
+      responses:
+        "200":
+          description: Internal account and the verified OIDC identity it was resolved from
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account, identity]
+                properties:
+                  account:
+                    $ref: "#/components/schemas/Account"
+                  identity:
+                    $ref: "#/components/schemas/Principal"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/flights/{number}:
+    get:
+      operationId: getFlight
+      parameters:
+        - name: number
+          in: path
+          required: true
+          schema:
+            type: string
+            example: TP1363
+      responses:
+        "200":
+          description: Current provider-backed flight record
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Flight not found
+  /v1/trips:
+    get:
+      operationId: listTrips
+      responses:
+        "200":
+          description: Trips owned by the authenticated account
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Trip"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      operationId: createTrip
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTrip"
+      responses:
+        "201":
+          description: Trip created for the authenticated account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trip"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Trip input is invalid
+  /v1/trips/{id}:
+    delete:
+      operationId: deleteTrip
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Trip deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Trip does not exist for this account
+  /v1/events:
+    get:
+      operationId: streamEvents
+      responses:
+        "200":
+          description: Authenticated Server-Sent Events stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/assistant:
+    post:
+      operationId: askTravelAssistant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+                  minLength: 1
+                  maxLength: 2000
+      responses:
+        "200":
+          description: Travel assistant response
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+components:
+  securitySchemes:
+    oidcBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT access token issued by OIDC_ISSUER_URL for OIDC_AUDIENCE.
+  responses:
+    Unauthorized:
+      description: Missing or invalid OIDC identity token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ServiceUnavailable:
+      description: A required dependency is unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Account:
+      type: object
+      required: [id, created_at]
+      description: Internal SkyVisor account. Stable across identity providers.
+      properties:
+        id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+    Principal:
+      type: object
+      required: [issuer, subject]
+      properties:
+        issuer:
+          type: string
+          format: uri
+        subject:
+          type: string
+        email:
+          type: string
+          format: email
+        email_verified:
+          type: boolean
+        name:
+          type: string
+    Trip:
+      type: object
+      required: [id, name, flights, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        flights:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+        starts_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    CreateTrip:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        flights:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            pattern: "^[A-Za-z0-9]{2,3}[0-9]{1,4}[A-Za-z]?$"
+        starts_at:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
