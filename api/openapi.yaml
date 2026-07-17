@@ -127,6 +127,38 @@ paths:
           description: The extraction provider failed
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /v1/trips/import/pdf:
+    post:
+      operationId: importTripPDF
+      description: Extract an itinerary from an uploaded PDF e-ticket and create a trip from it. Text-based PDFs only; scanned images are rejected.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "201":
+          description: Trip created from the extracted itinerary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trip"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          description: The PDF exceeds the 10MB limit
+        "422":
+          description: Missing file, unreadable PDF, or no itinerary found
+        "502":
+          description: The extraction provider failed
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/trips/{id}:
     delete:
       operationId: deleteTrip

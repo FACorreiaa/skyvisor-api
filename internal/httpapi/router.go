@@ -82,6 +82,7 @@ func New(deps Dependencies) http.Handler {
 		api.Get("/trips/{id}", getTrip(deps.Trips, deps.Flights))
 		api.Post("/trips", createTrip(deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
 		api.Post("/trips/import", importTrip(deps.Importer, deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
+		api.Post("/trips/import/pdf", importTripPDF(deps.Importer, deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
 		api.Delete("/trips/{id}", deleteTrip(deps.Trips))
 		api.Get("/watches", listWatchesWithShares(deps.Watches, deps.Shares))
 		api.Post("/watches", createWatch(deps.Watches, deps.Accounts, deps.Flights))
@@ -255,37 +256,95 @@ func importTrip(importer assistant.Importer, store trips.Store, watchStore watch
 
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		defer cancel()
-		itinerary, err := importer.ExtractItinerary(ctx, request.Text)
-		if errors.Is(err, assistant.ErrNoItinerary) {
-			writeError(w, http.StatusUnprocessableEntity, "no_itinerary", "No flights were found in the provided text")
+		importFromText(ctx, w, r, importer, request.Text, account, store, watchStore, flights, accountsStore)
+	}
+}
+
+// maxPDFBytes bounds uploaded e-tickets. Most are well under 1MB; the cap
+// protects the extractor and the model from oversized input.
+const maxPDFBytes = 10 << 20
+
+func importTripPDF(importer assistant.Importer, store trips.Store, watchStore watches.Store, flights aviation.Source, accountsStore accounts.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if importer == nil {
+			writeError(w, http.StatusServiceUnavailable, "import_unavailable", "Itinerary import is not configured")
 			return
 		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxPDFBytes+1<<16)
+		if err := r.ParseMultipartForm(maxPDFBytes); err != nil {
+			writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", "The PDF must be at most 10MB")
+			return
+		}
+		file, header, err := r.FormFile("file")
 		if err != nil {
-			slog.ErrorContext(r.Context(), "extract itinerary", "error", err)
-			writeError(w, http.StatusBadGateway, "import_error", "Itinerary import is temporarily unavailable")
+			writeError(w, http.StatusUnprocessableEntity, "missing_file", "Attach a PDF e-ticket in the 'file' field")
+			return
+		}
+		defer func() { _ = file.Close() }()
+		if header.Size > maxPDFBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", "The PDF must be at most 10MB")
 			return
 		}
 
-		input := itinerary.ToCreateTrip()
-		if err := normalizeTrip(&input); err != nil {
-			writeError(w, http.StatusUnprocessableEntity, "invalid_itinerary", "The extracted itinerary is invalid: "+err.Error())
-			return
-		}
-		created, err := store.Create(r.Context(), account.ID, input)
+		text, err := extractPDFText(file, header.Size)
 		if err != nil {
-			slog.ErrorContext(r.Context(), "create imported trip", "error", err)
-			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to save the imported trip")
+			slog.ErrorContext(r.Context(), "extract pdf text", "error", err)
+			writeError(w, http.StatusUnprocessableEntity, "unreadable_pdf", "Could not read text from that PDF. It may be a scanned image; paste the text instead")
 			return
 		}
-		auto := watches.AutoStart(r.Context(), account, created, watchStore, flights)
-		if len(auto.Started) > 0 && accountsStore != nil && account.Plan == domain.PlanFree && !account.ProTrialUsed {
-			_ = accountsStore.MarkProTrialUsed(r.Context(), account.ID)
+		text = strings.TrimSpace(text)
+		if text == "" {
+			writeError(w, http.StatusUnprocessableEntity, "empty_pdf", "No text found in that PDF. It may be a scanned image; paste the text instead")
+			return
 		}
-		created.AutoWatches = &auto
-		items := []domain.Trip{created}
-		enrichAndRisk(r.Context(), items, flights)
-		writeJSON(w, http.StatusCreated, items[0])
+		if len(text) > 20000 {
+			text = text[:20000]
+		}
+
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		defer cancel()
+		importFromText(ctx, w, r, importer, text, account, store, watchStore, flights, accountsStore)
 	}
+}
+
+// importFromText runs the shared extract → validate → persist → auto-watch
+// pipeline used by both the paste-text and PDF import paths.
+func importFromText(ctx context.Context, w http.ResponseWriter, r *http.Request, importer assistant.Importer, text string, account accounts.Account, store trips.Store, watchStore watches.Store, flights aviation.Source, accountsStore accounts.Store) {
+	itinerary, err := importer.ExtractItinerary(ctx, text)
+	if errors.Is(err, assistant.ErrNoItinerary) {
+		writeError(w, http.StatusUnprocessableEntity, "no_itinerary", "No flights were found in the provided text")
+		return
+	}
+	if err != nil {
+		slog.ErrorContext(r.Context(), "extract itinerary", "error", err)
+		writeError(w, http.StatusBadGateway, "import_error", "Itinerary import is temporarily unavailable")
+		return
+	}
+
+	input := itinerary.ToCreateTrip()
+	if err := normalizeTrip(&input); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_itinerary", "The extracted itinerary is invalid: "+err.Error())
+		return
+	}
+	created, err := store.Create(r.Context(), account.ID, input)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "create imported trip", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "Unable to save the imported trip")
+		return
+	}
+	auto := watches.AutoStart(r.Context(), account, created, watchStore, flights)
+	if len(auto.Started) > 0 && accountsStore != nil && account.Plan == domain.PlanFree && !account.ProTrialUsed {
+		_ = accountsStore.MarkProTrialUsed(r.Context(), account.ID)
+	}
+	created.AutoWatches = &auto
+	items := []domain.Trip{created}
+	enrichAndRisk(r.Context(), items, flights)
+	writeJSON(w, http.StatusCreated, items[0])
 }
 
 func deleteTrip(store trips.Store) http.HandlerFunc {

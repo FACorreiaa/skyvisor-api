@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -272,6 +273,40 @@ func TestImportTrip(t *testing.T) {
 	unavailable.ServeHTTP(disabled, authenticatedRequest(http.MethodPost, "/v1/trips/import", `{"text":"TP1363"}`, "alice-token"))
 	if disabled.Code != http.StatusServiceUnavailable {
 		t.Fatalf("disabled import status = %d", disabled.Code)
+	}
+}
+
+func TestImportTripPDF(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	// Missing file part.
+	noFile := &bytes.Buffer{}
+	noFileWriter := multipart.NewWriter(noFile)
+	_ = noFileWriter.WriteField("other", "x")
+	_ = noFileWriter.Close()
+	missing := httptest.NewRequest(http.MethodPost, "/v1/trips/import/pdf", noFile)
+	missing.Header.Set("Authorization", "Bearer alice-token")
+	missing.Header.Set("Content-Type", noFileWriter.FormDataContentType())
+	missingResp := httptest.NewRecorder()
+	router.ServeHTTP(missingResp, missing)
+	if missingResp.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("missing-file status = %d, body = %s", missingResp.Code, missingResp.Body.String())
+	}
+
+	// Non-PDF bytes in the file field -> unreadable.
+	garbage := &bytes.Buffer{}
+	garbageWriter := multipart.NewWriter(garbage)
+	part, _ := garbageWriter.CreateFormFile("file", "ticket.pdf")
+	_, _ = part.Write([]byte("this is not a pdf"))
+	_ = garbageWriter.Close()
+	bad := httptest.NewRequest(http.MethodPost, "/v1/trips/import/pdf", garbage)
+	bad.Header.Set("Authorization", "Bearer alice-token")
+	bad.Header.Set("Content-Type", garbageWriter.FormDataContentType())
+	badResp := httptest.NewRecorder()
+	router.ServeHTTP(badResp, bad)
+	if badResp.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("garbage-pdf status = %d, body = %s", badResp.Code, badResp.Body.String())
 	}
 }
 
