@@ -97,7 +97,7 @@ func (s *PostgresStore) GetByStripeCustomer(ctx context.Context, customerID stri
 
 func (s *PostgresStore) SetPlan(ctx context.Context, id string, plan domain.Plan, customerID, subscriptionID string) (Account, error) {
 	watchLimit := domain.FreeWatchLimit
-	if plan == domain.PlanPro {
+	if domain.IsPaidPlan(plan) {
 		watchLimit = -1
 	}
 	_, err := s.pool.Exec(ctx, `

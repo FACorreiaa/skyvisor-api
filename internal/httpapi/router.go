@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,29 +21,42 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/devices"
 	"github.com/FACorreiaa/skyvisor-api/internal/domain"
 	"github.com/FACorreiaa/skyvisor-api/internal/events"
+	"github.com/FACorreiaa/skyvisor-api/internal/integrations"
 	"github.com/FACorreiaa/skyvisor-api/internal/notify"
+	"github.com/FACorreiaa/skyvisor-api/internal/operations"
+	"github.com/FACorreiaa/skyvisor-api/internal/pats"
 	"github.com/FACorreiaa/skyvisor-api/internal/shares"
+	"github.com/FACorreiaa/skyvisor-api/internal/teams"
 	"github.com/FACorreiaa/skyvisor-api/internal/trips"
+	"github.com/FACorreiaa/skyvisor-api/internal/usage"
 	"github.com/FACorreiaa/skyvisor-api/internal/watches"
+	"github.com/getsentry/sentry-go"
+	sentryhttp "github.com/getsentry/sentry-go/http"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
+	"github.com/riandyrn/otelchi"
 )
 
 type Dependencies struct {
-	Auth      auth.Verifier
-	Accounts  accounts.Store
-	Trips     trips.Store
-	Watches   watches.Store
-	Shares    shares.Store
-	Devices   devices.Store
-	Flights   aviation.Source
-	Assistant assistant.Service
-	Importer  assistant.Importer
-	Hub       *events.Hub
-	Billing   *billing.Service
-	Mailer    notify.Mailer
-	Ready     func(context.Context) error
+	Auth         auth.Verifier
+	Accounts     accounts.Store
+	Trips        trips.Store
+	Watches      watches.Store
+	Shares       shares.Store
+	Devices      devices.Store
+	Teams        teams.Store
+	Usage        usage.Store
+	Operations   operations.Store
+	Integrations *integrations.Service
+	PATs         pats.Store
+	Flights      aviation.Source
+	Assistant    assistant.Service
+	Importer     assistant.Importer
+	Hub          *events.Hub
+	Billing      *billing.Service
+	Mailer       notify.Mailer
+	Ready        func(context.Context) error
 }
 
 func New(deps Dependencies) http.Handler {
@@ -50,7 +64,13 @@ func New(deps Dependencies) http.Handler {
 		deps.Hub = events.NewHub()
 	}
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID, middleware.Recoverer)
+	r.Use(middleware.RequestID)
+	r.Use(otelchi.Middleware("skyvisor-api", otelchi.WithChiRoutes(r)))
+	if sentry.CurrentHub().Client() != nil {
+		// Repanic so Recoverer (below) still converts the panic into a 500.
+		r.Use(sentryhttp.New(sentryhttp.Options{Repanic: true}).Handle)
+	}
+	r.Use(middleware.Recoverer)
 	r.Use(securityHeaders)
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -73,27 +93,57 @@ func New(deps Dependencies) http.Handler {
 	r.Get("/public/shares/{token}", publicShare(deps.Shares, deps.Flights))
 
 	r.Route("/v1", func(api chi.Router) {
-		api.Use(bearerAuth(deps.Auth))
+		api.Use(bearerAuth(deps.Auth, deps.PATs))
 		api.Use(resolveAccount(deps.Accounts))
+		api.Use(mcpMetering(deps.Usage))
+		if deps.PATs != nil {
+			api.Get("/pats", listPATs(deps.PATs))
+			api.Post("/pats", createPAT(deps.PATs))
+			api.Delete("/pats/{id}", revokePAT(deps.PATs))
+		}
 		api.Get("/me", meHandler(deps.Watches))
 		api.Patch("/me/preferences", updatePreferences(deps.Accounts, deps.Watches))
+		api.Get("/usage", getUsageHandler(deps.Usage, deps.Watches))
+		api.Get("/operations/dashboard", operationsDashboardHandler(deps.Watches, deps.Trips))
+		api.Get("/operations/cases", listOperationalCases(deps.Operations))
+		api.Post("/operations/cases", createOperationalCase(deps.Operations, deps.Integrations))
+		api.Get("/operations/cases/{id}", getOperationalCase(deps.Operations))
+		api.Patch("/operations/cases/{id}", updateOperationalCase(deps.Operations, deps.Integrations))
+		api.Post("/operations/cases/{id}/decisions", createDecisionRecord(deps.Operations, deps.Integrations))
+		api.Post("/operations/cases/{id}/decisions/{decisionID}/action", recordDecisionAction(deps.Operations, deps.Integrations))
+		api.Post("/operations/cases/{id}/decisions/{decisionID}/outcome", recordDecisionOutcome(deps.Operations, deps.Integrations))
+		api.Get("/operations/trust", decisionTrustMetrics(deps.Operations))
+		api.Get("/integrations/webhooks", listWebhookIntegrations(deps.Integrations))
+		api.Post("/integrations/webhooks", createWebhookIntegration(deps.Integrations))
+		api.Delete("/integrations/webhooks/{id}", deleteWebhookIntegration(deps.Integrations))
+		api.Post("/integrations/webhooks/{id}/test", testWebhookIntegration(deps.Integrations))
+		api.Get("/flights", listFlightsHandler(deps.Flights))
 		api.Get("/flights/{number}", flightHandler(deps.Flights))
+		api.Get("/airports/{iata}/board", airportBoardHandler(deps.Flights))
+		api.Get("/analytics", analyticsHandler(deps.Flights))
+		api.Get("/analytics/export.csv", analyticsExportHandler(deps.Flights))
 		api.Get("/trips", listTrips(deps.Trips, deps.Flights))
 		api.Get("/trips/{id}", getTrip(deps.Trips, deps.Flights))
+		api.Post("/trips/{id}/what-if", whatIfHandler(deps.Trips, deps.Flights, deps.Assistant, deps.Usage))
 		api.Post("/trips", createTrip(deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
 		api.Post("/trips/import", importTrip(deps.Importer, deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
 		api.Post("/trips/import/pdf", importTripPDF(deps.Importer, deps.Trips, deps.Watches, deps.Flights, deps.Accounts))
 		api.Delete("/trips/{id}", deleteTrip(deps.Trips))
-		api.Get("/watches", listWatchesWithShares(deps.Watches, deps.Shares))
-		api.Post("/watches", createWatch(deps.Watches, deps.Accounts, deps.Flights))
+		api.Get("/watches", listWatchesWithShares(deps.Watches, deps.Shares, deps.Teams))
+		api.Post("/watches", createWatch(deps.Watches, deps.Accounts, deps.Flights, deps.Teams))
 		api.Delete("/watches/{id}", deleteWatch(deps.Watches))
 		api.Post("/watches/{id}/share", createShare(deps.Shares, deps.Watches))
 		api.Delete("/shares/{token}", revokeShare(deps.Shares))
+		api.Get("/logistics/overview", logisticsOverviewHandler(deps.Flights))
+		api.Get("/team", getTeamHandler(deps.Teams))
+		api.Post("/team", createTeamHandler(deps.Teams))
+		api.Post("/team/join", joinTeamHandler(deps.Teams))
 		api.Post("/devices", registerDevice(deps.Devices))
 		api.Post("/billing/checkout", createCheckout(deps.Billing, deps.Accounts))
 		api.Post("/billing/portal", createPortal(deps.Billing))
 		api.Post("/billing/dev-activate-pro", devActivatePro(deps.Billing, deps.Accounts))
-		api.Post("/assistant", assistantHandler(deps.Assistant, deps.Trips, deps.Flights))
+		api.Post("/billing/dev-activate-business", devActivateBusiness(deps.Billing, deps.Accounts))
+		api.Post("/assistant", assistantHandler(deps.Assistant, deps.Trips, deps.Flights, deps.Usage))
 		api.Get("/events", eventStream(deps.Hub))
 	})
 	return r
@@ -111,11 +161,43 @@ func flightHandler(source aviation.Source) http.HandlerFunc {
 			return
 		}
 		if err != nil {
-			slog.ErrorContext(r.Context(), "flight lookup", "error", err)
-			writeError(w, http.StatusBadGateway, "provider_error", "Flight data is temporarily unavailable")
+			slog.ErrorContext(r.Context(), "lookup flight", "error", err)
+			writeError(w, http.StatusBadGateway, "provider_error", "Unable to fetch flight")
 			return
 		}
 		writeJSON(w, http.StatusOK, flight)
+	}
+}
+
+func listFlightsHandler(source aviation.Source) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		lister, ok := source.(aviation.FlightLister)
+		if !ok {
+			writeError(w, http.StatusNotImplemented, "not_supported", "Live flight listing is unavailable")
+			return
+		}
+		q := aviation.ListQuery{
+			Airline: r.URL.Query().Get("airline"),
+			DepIATA: r.URL.Query().Get("dep_iata"),
+			ArrIATA: r.URL.Query().Get("arr_iata"),
+			Status:  r.URL.Query().Get("status"),
+		}
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil {
+				q.Limit = n
+			}
+		}
+		flights, err := lister.ListFlights(r.Context(), q)
+		if errors.Is(err, aviation.ErrUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "provider_unavailable", "Flight provider is not configured")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "list flights", "error", err)
+			writeError(w, http.StatusBadGateway, "provider_error", "Unable to list flights")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": flights})
 	}
 }
 
@@ -373,10 +455,18 @@ func deleteTrip(store trips.Store) http.HandlerFunc {
 	}
 }
 
-func assistantHandler(service assistant.Service, tripStore trips.Store, flights aviation.Source) http.HandlerFunc {
+func assistantHandler(service assistant.Service, tripStore trips.Store, flights aviation.Source, usageStore usage.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {
 			writeError(w, 503, "assistant_unavailable", "Assistant is not configured")
+			return
+		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		if !consumeAssistantUsage(usageStore, account, w, r) {
 			return
 		}
 		var input domain.AssistantRequest
@@ -397,11 +487,6 @@ func assistantHandler(service assistant.Service, tripStore trips.Store, flights 
 		var answer string
 		var err error
 		if input.TripID != "" {
-			account, ok := accounts.FromContext(r.Context())
-			if !ok {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
-				return
-			}
 			if _, parseErr := uuid.Parse(input.TripID); parseErr != nil {
 				writeError(w, http.StatusUnprocessableEntity, "invalid_trip_id", "Trip ID must be a UUID")
 				return
@@ -517,11 +602,32 @@ func resolveAccount(store accounts.Store) func(http.Handler) http.Handler {
 	}
 }
 
-func bearerAuth(verifier auth.Verifier) func(http.Handler) http.Handler {
+func bearerAuth(verifier auth.Verifier, patStore pats.Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rawToken, ok := bearerToken(r.Header.Get("Authorization"))
-			if !ok || verifier == nil {
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+				return
+			}
+			if pats.IsPAT(rawToken) {
+				if patStore == nil {
+					writeError(w, http.StatusUnauthorized, "unauthorized", "Personal access tokens are not enabled")
+					return
+				}
+				identity, err := patStore.Authenticate(r.Context(), rawToken)
+				if err != nil {
+					if !errors.Is(err, pats.ErrInvalid) {
+						slog.ErrorContext(r.Context(), "authenticate pat", "error", err)
+					}
+					writeError(w, http.StatusUnauthorized, "unauthorized", "The access token is invalid, revoked, or expired")
+					return
+				}
+				principal := auth.Principal{Issuer: identity.Issuer, Subject: identity.Subject, Method: "pat"}
+				next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
+				return
+			}
+			if verifier == nil {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
 				return
 			}
@@ -530,6 +636,7 @@ func bearerAuth(verifier auth.Verifier) func(http.Handler) http.Handler {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
 				return
 			}
+			principal.Method = "oidc"
 			next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 		})
 	}

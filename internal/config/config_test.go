@@ -30,3 +30,27 @@ func TestLoadRejectsInsecureOIDCIssuer(t *testing.T) {
 		t.Fatal("Load() expected an error for an insecure OIDC issuer")
 	}
 }
+
+func TestLoadAutoMigrateDefaultsOff(t *testing.T) {
+	validEnvironment(t)
+	t.Setenv("AUTO_MIGRATE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AutoMigrate {
+		t.Fatal("AutoMigrate default should be false (Helm Job in production)")
+	}
+}
+
+func TestLoadAutoMigrateTruthy(t *testing.T) {
+	validEnvironment(t)
+	t.Setenv("AUTO_MIGRATE", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.AutoMigrate {
+		t.Fatal("AutoMigrate should be true when AUTO_MIGRATE=true")
+	}
+}

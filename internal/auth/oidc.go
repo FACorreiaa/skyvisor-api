@@ -19,6 +19,9 @@ type Principal struct {
 	Email         string `json:"email,omitempty"`
 	EmailVerified bool   `json:"email_verified,omitempty"`
 	Name          string `json:"name,omitempty"`
+	// Method records how the caller authenticated: "oidc" (default) or "pat".
+	// PAT-authenticated callers may not manage personal access tokens.
+	Method string `json:"-"`
 }
 
 type Verifier interface {

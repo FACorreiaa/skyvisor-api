@@ -10,16 +10,17 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
 	"github.com/FACorreiaa/skyvisor-api/internal/domain"
 	"github.com/FACorreiaa/skyvisor-api/internal/shares"
+	"github.com/FACorreiaa/skyvisor-api/internal/teams"
 	"github.com/FACorreiaa/skyvisor-api/internal/watches"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
 func listWatches(store watches.Store) http.HandlerFunc {
-	return listWatchesWithShares(store, nil)
+	return listWatchesWithShares(store, nil, nil)
 }
 
-func listWatchesWithShares(store watches.Store, shareStore shares.Store) http.HandlerFunc {
+func listWatchesWithShares(store watches.Store, shareStore shares.Store, teamStore teams.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if store == nil {
 			writeError(w, http.StatusServiceUnavailable, "watches_unavailable", "Watches are not configured")
@@ -39,6 +40,26 @@ func listWatchesWithShares(store watches.Store, shareStore shares.Store) http.Ha
 		if items == nil {
 			items = []domain.Watch{}
 		}
+		seen := make(map[string]struct{}, len(items))
+		for _, item := range items {
+			seen[item.ID] = struct{}{}
+		}
+		if teamStore != nil {
+			if team, teamErr := teamStore.GetByAccount(r.Context(), account.ID); teamErr == nil && team.ID != "" {
+				teamWatches, listErr := store.ListByTeam(r.Context(), team.ID)
+				if listErr != nil {
+					slog.WarnContext(r.Context(), "list team watches", "error", listErr)
+				} else {
+					for _, tw := range teamWatches {
+						if _, ok := seen[tw.ID]; ok {
+							continue
+						}
+						items = append(items, tw)
+						seen[tw.ID] = struct{}{}
+					}
+				}
+			}
+		}
 		if shareStore != nil {
 			for i := range items {
 				if link, linkErr := shareStore.GetByWatch(r.Context(), account.ID, items[i].ID); linkErr == nil {
@@ -51,7 +72,7 @@ func listWatchesWithShares(store watches.Store, shareStore shares.Store) http.Ha
 	}
 }
 
-func createWatch(store watches.Store, accountsStore accounts.Store, flights aviation.Source) http.HandlerFunc {
+func createWatch(store watches.Store, accountsStore accounts.Store, flights aviation.Source, teamStore teams.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if store == nil {
 			writeError(w, http.StatusServiceUnavailable, "watches_unavailable", "Watches are not configured")
@@ -90,11 +111,30 @@ func createWatch(store watches.Store, accountsStore accounts.Store, flights avia
 			writeJSON(w, http.StatusPaymentRequired, map[string]any{
 				"error": map[string]string{
 					"code":    "watch_limit_reached",
-					"message": "Free accounts can watch one flight at a time. Upgrade to Pro for unlimited watches.",
+					"message": "Free accounts can watch up to 5 flights at a time. Upgrade to Pro for unlimited watches.",
 				},
 				"entitlements": entitlements,
 			})
 			return
+		}
+
+		if input.ShareWithTeam {
+			if !account.Entitlements(active).CanTeamShare || teamStore == nil {
+				writeJSON(w, http.StatusPaymentRequired, map[string]any{
+					"error": map[string]string{
+						"code":    "team_requires_business",
+						"message": "Sharing watches with a team requires Business.",
+					},
+					"entitlements": account.Entitlements(active),
+				})
+				return
+			}
+			team, teamErr := teamStore.GetByAccount(r.Context(), account.ID)
+			if teamErr != nil {
+				writeError(w, http.StatusUnprocessableEntity, "no_team", "Create or join a team before sharing watches")
+				return
+			}
+			input.TeamID = team.ID
 		}
 
 		var flight *domain.Flight

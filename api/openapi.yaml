@@ -1,10 +1,13 @@
-openapi: 3.1.0
+openapi: 3.0.3
 info:
   title: SkyVisor API
-  version: 0.2.0
-  description: OIDC-authenticated travel and flight API.
+  version: 0.8.0
+  description: OIDC-authenticated travel and flight API. Product source of truth for web, mobile, and MCP.
 servers:
+  - url: http://127.0.0.1:8080
+    description: Local skyvisor-api
   - url: https://api.skyvisor.app
+    description: Production
 security:
   - oidcBearer: []
 paths:
@@ -24,24 +27,186 @@ paths:
           description: PostgreSQL is reachable
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /v1/usage:
+    get:
+      operationId: getUsage
+      summary: UTC-day MCP and assistant usage vs plan limits
+      responses:
+        "200":
+          description: Usage snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageSnapshot"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/pats:
+    get:
+      operationId: listPersonalAccessTokens
+      summary: List the account's personal access tokens (metadata only)
+      responses:
+        "200":
+          description: Tokens owned by the authenticated account
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PersonalAccessToken"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: PAT-authenticated callers may not manage tokens; sign in with OIDC
+    post:
+      operationId: createPersonalAccessToken
+      summary: Create a long-lived token for the remote MCP connector
+      description: The plaintext token (svr_pat_...) is returned exactly once. Requires OIDC authentication; a PAT cannot mint another PAT.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 80
+                expires_in:
+                  type: string
+                  description: Optional Go duration between 1h and 17520h (2 years); omit for no expiry
+                  example: 8760h
+      responses:
+        "201":
+          description: Token created; plaintext shown once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, plaintext]
+                properties:
+                  token:
+                    $ref: "#/components/schemas/PersonalAccessToken"
+                  plaintext:
+                    type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: PAT-authenticated callers may not manage tokens
+        "422":
+          description: Invalid name or expiry
+  /v1/pats/{id}:
+    delete:
+      operationId: revokePersonalAccessToken
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Token revoked; takes effect immediately
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: PAT-authenticated callers may not manage tokens
+        "404":
+          description: Token not found for this account
   /v1/me:
     get:
       operationId: currentPrincipal
       responses:
         "200":
-          description: Internal account and the verified OIDC identity it was resolved from
+          description: Internal account, verified OIDC identity, and plan entitlements
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/me/preferences:
+    patch:
+      operationId: updatePreferences
+      description: Update notification preferences for the authenticated account.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Preferences"
+      responses:
+        "200":
+          description: Updated account and current entitlements
           content:
             application/json:
               schema:
                 type: object
-                required: [account, identity]
+                required: [account, entitlements]
                 properties:
                   account:
                     $ref: "#/components/schemas/Account"
-                  identity:
-                    $ref: "#/components/schemas/Principal"
+                  entitlements:
+                    $ref: "#/components/schemas/Entitlements"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Provide email_alerts
+  /v1/flights:
+    get:
+      operationId: listFlights
+      summary: List live or filtered flights from the aviation provider
+      parameters:
+        - name: airline
+          in: query
+          schema:
+            type: string
+            example: TP
+        - name: dep_iata
+          in: query
+          schema:
+            type: string
+            example: LIS
+        - name: arr_iata
+          in: query
+          schema:
+            type: string
+            example: OPO
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [scheduled, active, landed, cancelled, incident, diverted]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Filtered flight records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Flight"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/flights/{number}:
     get:
       operationId: getFlight
@@ -55,10 +220,131 @@ paths:
       responses:
         "200":
           description: Current provider-backed flight record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Flight"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: Flight not found
+  /v1/airports/{iata}/board:
+    get:
+      operationId: getAirportBoard
+      summary: Arrivals and departures board for one airport
+      parameters:
+        - name: iata
+          in: path
+          required: true
+          schema:
+            type: string
+            example: LIS
+            minLength: 3
+            maxLength: 3
+        - name: direction
+          in: query
+          schema:
+            type: string
+            enum: [arrivals, departures, both]
+            default: both
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [scheduled, active, landed, cancelled, incident, diverted]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 40
+      responses:
+        "200":
+          description: Airport board snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AirportBoard"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid IATA or direction
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/analytics:
+    get:
+      operationId: getAnalytics
+      summary: Flight performance analytics for an airline and/or airport
+      parameters:
+        - name: airline
+          in: query
+          schema:
+            type: string
+            example: TP
+        - name: airport
+          in: query
+          schema:
+            type: string
+            example: LIS
+        - name: window_days
+          in: query
+          schema:
+            type: integer
+            description: Free max 7, Pro max 90. Oversized requests are capped.
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Analytics report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnalyticsReport"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Missing airline/airport filter
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/analytics/export.csv:
+    get:
+      operationId: exportAnalyticsCSV
+      summary: CSV export of analytics (Pro only)
+      parameters:
+        - name: airline
+          in: query
+          schema:
+            type: string
+        - name: airport
+          in: query
+          schema:
+            type: string
+        - name: window_days
+          in: query
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: CSV attachment
+          content:
+            text/csv:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Export requires Pro
+        "422":
+          description: Missing airline/airport filter
   /v1/trips:
     get:
       operationId: listTrips
@@ -160,6 +446,26 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/trips/{id}:
+    get:
+      operationId: getTrip
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Trip with segments enriched with live flight data and connection risk
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Trip"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Trip does not exist for this account
     delete:
       operationId: deleteTrip
       parameters:
@@ -176,12 +482,52 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: Trip does not exist for this account
+  /v1/trips/{id}/what-if:
+    post:
+      operationId: evaluateTripWhatIf
+      summary: Evaluate a delay what-if scenario on a trip without persisting
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WhatIfRequest"
+      responses:
+        "200":
+          description: Scored scenario result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WhatIfResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Trip does not exist for this account
+        "422":
+          description: Invalid segment index or delay
   /v1/watches:
     get:
       operationId: listWatches
       responses:
         "200":
           description: Active flight watches for the account
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Watch"
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:
@@ -199,9 +545,16 @@ paths:
                 trip_id:
                   type: string
                   format: uuid
+                share_with_team:
+                  type: boolean
+                  description: Attach watch to caller's Business team (Business only)
       responses:
         "201":
           description: Watch created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Watch"
         "402":
           description: Free-plan watch limit reached
         "401":
@@ -225,12 +578,127 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           description: Watch not found
+  /v1/watches/{id}/share:
+    post:
+      operationId: createShare
+      description: Create a public, revocable pickup share link for a watched flight. Links expire after 48 hours.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                  maxLength: 80
+      responses:
+        "201":
+          description: Share link created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShareLink"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Watch not found
+        "422":
+          description: Watch ID must be a UUID
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/shares/{token}:
+    delete:
+      operationId: revokeShare
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Share link revoked
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Share link not found
+  /public/shares/{token}:
+    get:
+      operationId: getPublicShare
+      security: []
+      description: Unauthenticated view of a shared flight for pickup pages.
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Shared flight snapshot, refreshed with live data when available
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicShare"
+        "404":
+          description: Share link not found
+        "410":
+          description: Share link expired
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/billing/webhook:
+    post:
+      operationId: stripeWebhook
+      security: []
+      summary: Stripe webhook receiver (signature-verified)
+      description: Unauthenticated. Stripe-Signature header is required. Not for Bruno manual auth flows.
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Event accepted or intentionally ignored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok, ignored]
+        "400":
+          description: Invalid signature or payload
   /v1/billing/checkout:
     post:
       operationId: createCheckout
       responses:
         "200":
           description: Stripe Checkout session URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutSession"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "503":
           description: Stripe is not configured
   /v1/billing/portal:
@@ -239,11 +707,462 @@ paths:
       responses:
         "200":
           description: Stripe Customer Portal session URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutSession"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "409":
           description: Account has no Stripe customer yet
         "503":
           description: Stripe is not configured
+  /v1/billing/dev-activate-pro:
+    post:
+      operationId: devActivatePro
+      description: Development only. Activates the Pro plan without payment when BILLING_DEV_MODE is enabled; responds 404 otherwise.
+      responses:
+        "200":
+          description: Account upgraded to Pro (dev mode)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account, entitlements]
+                properties:
+                  account:
+                    $ref: "#/components/schemas/Account"
+                  entitlements:
+                    $ref: "#/components/schemas/Entitlements"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Dev mode is not enabled
+  /v1/operations/dashboard:
+    get:
+      operationId: getOperationsDashboard
+      summary: Account-scoped operational command center
+      description: Real watch, disruption, connection-risk, and freshness data for the signed-in dashboard. Metrics that have not been collected are not synthesized.
+      responses:
+        "200":
+          description: Current operations dashboard
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationsDashboard"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /v1/operations/cases:
+    get:
+      operationId: listOperationalCases
+      summary: List customer-owned operational cases
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [open, monitoring, action_required, resolved, closed]
+      responses:
+        "200":
+          description: Operational cases ordered by latest activity
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OperationalCase"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+    post:
+      operationId: createOperationalCase
+      summary: Bind a shipment, passenger, crew, or aircraft dependency to operational context
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOperationalCase"
+      responses:
+        "201":
+          description: Operational case created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationalCase"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+        "422":
+          description: Invalid case input
+  /v1/operations/cases/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getOperationalCase
+      summary: Get a case with decisions and append-only audit events
+      responses:
+        "200":
+          description: Full operational case
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationalCaseDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+        "404":
+          description: Case not found in the authenticated account
+    patch:
+      operationId: updateOperationalCase
+      summary: Update case ownership, escalation, deadlines, alternatives, or status
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateOperationalCase"
+      responses:
+        "200":
+          description: Updated case
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationalCase"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+        "404":
+          description: Case not found
+        "422":
+          description: Invalid update
+  /v1/operations/cases/{id}/decisions:
+    post:
+      operationId: createDecisionRecord
+      summary: Persist signal, prediction, confidence, recommendation, and approval policy
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDecisionRecord"
+      responses:
+        "201":
+          description: Decision proposed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+        "404":
+          description: Case not found
+        "422":
+          description: Invalid decision input
+  /v1/operations/cases/{id}/decisions/{decisionID}/action:
+    post:
+      operationId: recordDecisionAction
+      summary: Approve, reject, or execute a recommendation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: decisionID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordDecisionAction"
+      responses:
+        "200":
+          description: Action transition recorded and audited
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+        "404":
+          description: Decision not found
+        "422":
+          description: Invalid or unapproved transition
+  /v1/operations/cases/{id}/decisions/{decisionID}/outcome:
+    post:
+      operationId: recordDecisionOutcome
+      summary: Record actual prediction and action outcomes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: decisionID
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RecordDecisionOutcome"
+      responses:
+        "200":
+          description: Outcome recorded and included in trust metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionRecord"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+        "404":
+          description: Decision not found
+        "422":
+          description: Invalid outcome
+  /v1/operations/trust:
+    get:
+      operationId: getDecisionTrustMetrics
+      summary: Measured prediction and action performance for the authenticated account
+      responses:
+        "200":
+          description: Precision, false-positive rate, lead time, action success, and breakdowns
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionTrustMetrics"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+  /v1/integrations/webhooks:
+    get:
+      operationId: listWebhookIntegrations
+      summary: List signed workflow webhook destinations
+      responses:
+        "200":
+          description: Webhook integrations and latest delivery state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WebhookIntegration"
+        "402":
+          description: Business plan required
+        "503":
+          description: WEBHOOK_SIGNING_KEY is not configured
+    post:
+      operationId: createWebhookIntegration
+      summary: Create a public HTTPS destination and return its HMAC secret once
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWebhookIntegration"
+      responses:
+        "201":
+          description: Webhook created; signing_secret is returned only in this response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookIntegrationCreated"
+        "402":
+          description: Business plan required
+        "422":
+          description: Invalid, non-HTTPS, private, or unsupported destination
+  /v1/integrations/webhooks/{id}:
+    delete:
+      operationId: deleteWebhookIntegration
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Webhook removed
+        "404":
+          description: Webhook not found
+  /v1/integrations/webhooks/{id}/test:
+    post:
+      operationId: testWebhookIntegration
+      summary: Send a signed test event and record delivery status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Test delivered successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookDelivery"
+        "502":
+          description: Destination failed or rejected the event
+  /v1/logistics/overview:
+    get:
+      operationId: getLogisticsOverview
+      summary: Business cargo and disruption overview
+      parameters:
+        - name: airline
+          in: query
+          schema:
+            type: string
+            example: FX
+        - name: airport
+          in: query
+          schema:
+            type: string
+            example: MEM
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Cargo flights and disruption signals
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LogisticsOverview"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+  /v1/team:
+    get:
+      operationId: getTeam
+      summary: Get the caller's Business team workspace
+      responses:
+        "200":
+          description: Team details including invite code
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Account is not on a team
+    post:
+      operationId: createTeam
+      summary: Create a Business team (owner only, one team per account)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTeam"
+      responses:
+        "201":
+          description: Team created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Business plan required
+        "409":
+          description: Already owns or belongs to a team
+  /v1/team/join:
+    post:
+      operationId: joinTeam
+      summary: Join a team with an invite code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JoinTeam"
+      responses:
+        "200":
+          description: Joined team
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Already a member or seat limit reached
+        "422":
+          description: Invalid invite code
+  /v1/billing/dev-activate-business:
+    post:
+      operationId: devActivateBusiness
+      description: Development only. Activates Business when BILLING_DEV_MODE is enabled.
+      responses:
+        "200":
+          description: Account upgraded to Business
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account, entitlements]
+                properties:
+                  account:
+                    $ref: "#/components/schemas/Account"
+                  entitlements:
+                    $ref: "#/components/schemas/Entitlements"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Dev mode is not enabled
   /v1/devices:
+
     post:
       operationId: registerDevice
       requestBody:
@@ -262,6 +1181,14 @@ paths:
       responses:
         "201":
           description: Device registered for push alerts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PushDevice"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          description: Invalid platform or token
   /v1/events:
     get:
       operationId: streamEvents
@@ -290,11 +1217,21 @@ paths:
                   type: string
                   minLength: 1
                   maxLength: 2000
+                trip_id:
+                  type: string
+                  format: uuid
+                  description: When set, answers are grounded on this trip's live facts
       responses:
         "200":
           description: Travel assistant response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssistantResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Trip not found when trip_id is set
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 components:
@@ -318,9 +1255,19 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    Me:
+      type: object
+      required: [account, identity, entitlements]
+      properties:
+        account:
+          $ref: "#/components/schemas/Account"
+        identity:
+          $ref: "#/components/schemas/Principal"
+        entitlements:
+          $ref: "#/components/schemas/Entitlements"
     Account:
       type: object
-      required: [id, created_at, plan, watch_limit]
+      required: [id, created_at, plan, watch_limit, email_alerts]
       description: Internal SkyVisor account. Stable across identity providers.
       properties:
         id:
@@ -331,12 +1278,21 @@ components:
           format: date-time
         plan:
           type: string
-          enum: [free, pro]
+          enum: [free, pro, business]
         watch_limit:
           type: integer
           description: Concurrent active watches; -1 means unlimited
         pro_trial_used:
           type: boolean
+        email:
+          type: string
+          format: email
+        email_alerts:
+          type: boolean
+        stripe_customer_id:
+          type: string
+        stripe_subscription_id:
+          type: string
     Principal:
       type: object
       required: [issuer, subject]
@@ -378,6 +1334,49 @@ components:
         notes:
           type: string
           maxLength: 500
+        live:
+          $ref: "#/components/schemas/Flight"
+        connection_risk:
+          type: string
+          enum: [ok, tight, miss_likely, unknown]
+    ConnectionRisk:
+      type: object
+      required: [from_flight, to_flight, risk, reason]
+      properties:
+        from_flight:
+          type: string
+        to_flight:
+          type: string
+        from_iata:
+          type: string
+        to_iata:
+          type: string
+        layover_minutes:
+          type: integer
+        risk:
+          type: string
+          enum: [ok, tight, miss_likely, unknown]
+        reason:
+          type: string
+    AutoWatchSkipped:
+      type: object
+      required: [flight_number, reason]
+      properties:
+        flight_number:
+          type: string
+        reason:
+          type: string
+    AutoWatchResult:
+      type: object
+      properties:
+        started:
+          type: array
+          items:
+            type: string
+        skipped:
+          type: array
+          items:
+            $ref: "#/components/schemas/AutoWatchSkipped"
     Trip:
       type: object
       required: [id, name, segments, created_at]
@@ -393,8 +1392,15 @@ components:
           items:
             $ref: "#/components/schemas/TripSegment"
         starts_at:
-          type: [string, "null"]
+          type: string
+          nullable: true
           format: date-time
+        connections:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConnectionRisk"
+        auto_watches:
+          $ref: "#/components/schemas/AutoWatchResult"
         created_at:
           type: string
           format: date-time
@@ -415,6 +1421,1112 @@ components:
         starts_at:
           type: string
           format: date-time
+    AirportBoard:
+      type: object
+      required: [iata, arrivals, departures, generated_at]
+      properties:
+        iata:
+          type: string
+          example: LIS
+        arrivals:
+          type: array
+          items:
+            $ref: "#/components/schemas/Flight"
+        departures:
+          type: array
+          items:
+            $ref: "#/components/schemas/Flight"
+        generated_at:
+          type: string
+          format: date-time
+    AnalyticsReport:
+      type: object
+      required: [window_days, window_capped, plan, can_export, summary, routes, airports, sample_size, generated_at]
+      properties:
+        window_days:
+          type: integer
+        window_capped:
+          type: boolean
+        plan:
+          type: string
+          enum: [free, pro]
+        can_export:
+          type: boolean
+        airline:
+          type: string
+        airport:
+          type: string
+        summary:
+          type: object
+          properties:
+            flight_count:
+              type: integer
+            on_time_count:
+              type: integer
+            delayed_count:
+              type: integer
+            cancelled_count:
+              type: integer
+            on_time_percent:
+              type: number
+            avg_departure_delay_minutes:
+              type: number
+            avg_arrival_delay_minutes:
+              type: number
+        routes:
+          type: array
+          items:
+            type: object
+            properties:
+              departure_iata:
+                type: string
+              arrival_iata:
+                type: string
+              flights:
+                type: integer
+              avg_delay_minutes:
+                type: number
+              on_time_percent:
+                type: number
+        airports:
+          type: array
+          items:
+            type: object
+            properties:
+              iata:
+                type: string
+              departures:
+                type: integer
+              arrivals:
+                type: integer
+              avg_delay_minutes:
+                type: number
+        sample_size:
+          type: integer
+        generated_at:
+          type: string
+          format: date-time
+    WhatIfRequest:
+      type: object
+      required: [segment_index]
+      properties:
+        segment_index:
+          type: integer
+          minimum: 0
+        delay_departure_minutes:
+          type: integer
+          minimum: 0
+          maximum: 1440
+        delay_arrival_minutes:
+          type: integer
+          minimum: 0
+          maximum: 1440
+        question:
+          type: string
+          maxLength: 2000
+    WhatIfResult:
+      type: object
+      required: [trip, scenario, summary, generated_at]
+      properties:
+        trip:
+          $ref: "#/components/schemas/Trip"
+        baseline_connections:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConnectionRisk"
+        scenario:
+          $ref: "#/components/schemas/WhatIfRequest"
+        summary:
+          type: string
+        assistant_answer:
+          type: string
+        model:
+          type: string
+        generated_at:
+          type: string
+          format: date-time
+    AssistantResponse:
+      type: object
+      required: [answer, model, grounded]
+      properties:
+        answer:
+          type: string
+        model:
+          type: string
+        trip_id:
+          type: string
+          format: uuid
+        grounded:
+          type: boolean
+    FlightLive:
+      type: object
+      required: [latitude, longitude, is_ground]
+      properties:
+        latitude:
+          type: number
+        longitude:
+          type: number
+        altitude:
+          type: number
+        speed:
+          type: number
+        is_ground:
+          type: boolean
+        updated_at:
+          type: string
+          format: date-time
+    InboundAircraft:
+      type: object
+      properties:
+        registration:
+          type: string
+        flight_number:
+          type: string
+        status:
+          type: string
+        origin_iata:
+          type: string
+        destination_iata:
+          type: string
+        estimated_arrival:
+          type: string
+          format: date-time
+        arrival_delay_minutes:
+          type: integer
+        minutes_until_arrival:
+          type: integer
+        late_risk:
+          type: boolean
+        message:
+          type: string
+    Flight:
+      type: object
+      required: [number, status, airline, departure_iata, arrival_iata, updated_at]
+      properties:
+        instance_id:
+          type: string
+        number:
+          type: string
+        status:
+          type: string
+        airline:
+          type: string
+        departure_iata:
+          type: string
+        arrival_iata:
+          type: string
+        departure_terminal:
+          type: string
+        departure_gate:
+          type: string
+        departure_delay_minutes:
+          type: integer
+        arrival_terminal:
+          type: string
+        arrival_gate:
+          type: string
+        arrival_baggage:
+          type: string
+        arrival_delay_minutes:
+          type: integer
+        scheduled_at:
+          type: string
+          format: date-time
+        estimated_departure:
+          type: string
+          format: date-time
+        estimated_arrival:
+          type: string
+          format: date-time
+        actual_departure:
+          type: string
+          format: date-time
+        actual_arrival:
+          type: string
+          format: date-time
+        aircraft_registration:
+          type: string
+        aircraft_iata:
+          type: string
+        live:
+          $ref: "#/components/schemas/FlightLive"
+        inbound:
+          $ref: "#/components/schemas/InboundAircraft"
+        provenance:
+          $ref: "#/components/schemas/SourceProvenance"
+        freshness:
+          $ref: "#/components/schemas/DataFreshness"
+        updated_at:
+          type: string
+          format: date-time
+    SourceProvenance:
+      type: object
+      required: [provider]
+      properties:
+        provider:
+          type: string
+        product:
+          type: string
+        observed_at:
+          type: string
+          format: date-time
+        ingested_at:
+          type: string
+          format: date-time
+    DataFreshness:
+      type: object
+      required: [status, stale_after_seconds]
+      properties:
+        status:
+          type: string
+          enum: [fresh, stale, unknown]
+        observed_at:
+          type: string
+          format: date-time
+        age_seconds:
+          type: integer
+          minimum: 0
+        stale_after_seconds:
+          type: integer
+          minimum: 0
+    Watch:
+      type: object
+      required: [id, flight_number, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        flight_number:
+          type: string
+        trip_id:
+          type: string
+          format: uuid
+        team_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+        flight:
+          $ref: "#/components/schemas/Flight"
+        last_event_type:
+          type: string
+        last_event_at:
+          type: string
+          format: date-time
+        share:
+          $ref: "#/components/schemas/ShareLink"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    ShareLink:
+      type: object
+      required: [token, watch_id, url_path, expires_at, created_at]
+      description: Public, revocable pickup page for a watched flight.
+      properties:
+        token:
+          type: string
+        watch_id:
+          type: string
+          format: uuid
+        url_path:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    PublicShare:
+      type: object
+      required: [flight_number, expires_at]
+      description: Unauthenticated view of a shared flight.
+      properties:
+        flight_number:
+          type: string
+        flight:
+          $ref: "#/components/schemas/Flight"
+        expires_at:
+          type: string
+          format: date-time
+        label:
+          type: string
+    Preferences:
+      type: object
+      required: [email_alerts]
+      properties:
+        email_alerts:
+          type: boolean
+    CheckoutSession:
+      type: object
+      required: [id, url]
+      properties:
+        id:
+          type: string
+        url:
+          type: string
+          format: uri
+    PushDevice:
+      type: object
+      required: [id, platform, token, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        platform:
+          type: string
+          enum: [ios, android, web]
+        token:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    Entitlements:
+      type: object
+      required:
+        - plan
+        - watch_limit
+        - active_watches
+        - can_create_watch
+        - pro_trial_eligible
+        - email_alerts
+        - analytics_window_days
+        - can_export_analytics
+        - can_access_logistics
+        - can_team_share
+        - mcp_daily_read_limit
+        - mcp_daily_action_limit
+        - assistant_daily_limit
+      properties:
+        plan:
+          type: string
+          enum: [free, pro, business]
+        watch_limit:
+          type: integer
+          description: Concurrent active watches; -1 means unlimited
+        active_watches:
+          type: integer
+        can_create_watch:
+          type: boolean
+        pro_trial_eligible:
+          type: boolean
+        email_alerts:
+          type: boolean
+        analytics_window_days:
+          type: integer
+          description: Max analytics lookback days for this plan (Free 7, Pro/Business 90)
+        can_export_analytics:
+          type: boolean
+        can_access_logistics:
+          type: boolean
+        can_team_share:
+          type: boolean
+        team_seat_limit:
+          type: integer
+        mcp_daily_read_limit:
+          type: integer
+          description: -1 unlimited; Free 100
+        mcp_daily_action_limit:
+          type: integer
+          description: -1 unlimited; Free 0 (read-only MCP)
+        assistant_daily_limit:
+          type: integer
+          description: -1 unlimited; Free 10
+    LogisticsOverview:
+      type: object
+      required: [cargo_flights, disruptions, sample_size, generated_at]
+      properties:
+        cargo_flights:
+          type: array
+          items:
+            $ref: "#/components/schemas/Flight"
+        disruptions:
+          type: array
+          items:
+            $ref: "#/components/schemas/LogisticsDisruption"
+        airline:
+          type: string
+        airport:
+          type: string
+        sample_size:
+          type: integer
+        generated_at:
+          type: string
+          format: date-time
+    OperationsDashboard:
+      type: object
+      required: [summary, attention, watches, connections, freshness, generated_at]
+      properties:
+        summary:
+          $ref: "#/components/schemas/OperationsSummary"
+        attention:
+          type: array
+          items:
+            $ref: "#/components/schemas/OperationsAttention"
+        watches:
+          type: array
+          items:
+            $ref: "#/components/schemas/OperationsWatch"
+        connections:
+          type: array
+          items:
+            $ref: "#/components/schemas/OperationsConnection"
+        freshness:
+          $ref: "#/components/schemas/OperationsFreshness"
+        generated_at:
+          type: string
+          format: date-time
+    OperationsSummary:
+      type: object
+      required: [active_watches, flights_at_risk, cancelled_flights, late_inbound_flights, trips, at_risk_connections]
+      properties:
+        active_watches:
+          type: integer
+        flights_at_risk:
+          type: integer
+        cancelled_flights:
+          type: integer
+        late_inbound_flights:
+          type: integer
+        trips:
+          type: integer
+        at_risk_connections:
+          type: integer
+    OperationsAttention:
+      type: object
+      required: [id, kind, severity, title, reason]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [cancelled, diverted, late_inbound, delayed, connection]
+        severity:
+          type: string
+          enum: [critical, high, medium, low]
+        title:
+          type: string
+        flight_number:
+          type: string
+        route:
+          type: string
+        status:
+          type: string
+        reason:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    OperationsWatch:
+      type: object
+      required: [watch_id, flight_number, inbound_late_risk, freshness_status]
+      properties:
+        watch_id:
+          type: string
+          format: uuid
+        flight_number:
+          type: string
+        route:
+          type: string
+        status:
+          type: string
+        departure_gate:
+          type: string
+        arrival_gate:
+          type: string
+        departure_delay_minutes:
+          type: integer
+        arrival_delay_minutes:
+          type: integer
+        inbound_late_risk:
+          type: boolean
+        freshness_status:
+          type: string
+          enum: [fresh, stale, unknown]
+        updated_at:
+          type: string
+          format: date-time
+    OperationsConnection:
+      type: object
+      required: [trip_id, trip_name, from_flight, to_flight, risk, reason]
+      properties:
+        trip_id:
+          type: string
+          format: uuid
+        trip_name:
+          type: string
+        from_flight:
+          type: string
+        to_flight:
+          type: string
+        airport:
+          type: string
+        layover_minutes:
+          type: integer
+        risk:
+          type: string
+          enum: [tight, miss_likely, unknown]
+        reason:
+          type: string
+    OperationsFreshness:
+      type: object
+      required: [provider, status, fresh_records, stale_records, unknown_records, stale_after_seconds]
+      properties:
+        provider:
+          type: string
+        status:
+          type: string
+          enum: [fresh, stale, unknown]
+        fresh_records:
+          type: integer
+        stale_records:
+          type: integer
+        unknown_records:
+          type: integer
+        latest_observation_at:
+          type: string
+          format: date-time
+        oldest_observation_at:
+          type: string
+          format: date-time
+        stale_after_seconds:
+          type: integer
+    OperationalAlternative:
+      type: object
+      required: [id, kind, label, approved]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        label:
+          type: string
+        details:
+          type: string
+        approved:
+          type: boolean
+    OperationalCase:
+      type: object
+      required: [id, kind, reference, title, flight_numbers, status, severity, approved_alternatives, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [shipment, passenger, crew, aircraft, other]
+        reference:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        trip_id:
+          type: string
+          format: uuid
+        flight_numbers:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [open, monitoring, action_required, resolved, closed]
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+        owner:
+          type: string
+        escalation_policy:
+          type: string
+        handoff_deadline:
+          type: string
+          format: date-time
+        sla_deadline:
+          type: string
+          format: date-time
+        sla_currency:
+          type: string
+        sla_value_minor:
+          type: integer
+          format: int64
+        failure_cost_minor:
+          type: integer
+          format: int64
+        approved_alternatives:
+          type: array
+          items:
+            $ref: "#/components/schemas/OperationalAlternative"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        closed_at:
+          type: string
+          format: date-time
+    CreateOperationalCase:
+      type: object
+      required: [kind, reference, title]
+      properties:
+        kind:
+          type: string
+          enum: [shipment, passenger, crew, aircraft, other]
+        reference:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        trip_id:
+          type: string
+          format: uuid
+        flight_numbers:
+          type: array
+          items:
+            type: string
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+        owner:
+          type: string
+        escalation_policy:
+          type: string
+        handoff_deadline:
+          type: string
+          format: date-time
+        sla_deadline:
+          type: string
+          format: date-time
+        sla_currency:
+          type: string
+        sla_value_minor:
+          type: integer
+          format: int64
+          minimum: 0
+        failure_cost_minor:
+          type: integer
+          format: int64
+          minimum: 0
+        approved_alternatives:
+          type: array
+          items:
+            $ref: "#/components/schemas/OperationalAlternative"
+    UpdateOperationalCase:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [open, monitoring, action_required, resolved, closed]
+        severity:
+          type: string
+          enum: [low, medium, high, critical]
+        owner:
+          type: string
+        escalation_policy:
+          type: string
+        handoff_deadline:
+          type: string
+          format: date-time
+        sla_deadline:
+          type: string
+          format: date-time
+        approved_alternatives:
+          type: array
+          items:
+            $ref: "#/components/schemas/OperationalAlternative"
+    CreateDecisionRecord:
+      type: object
+      required: [signal_type, signal_source, prediction_type, recommendation_type, recommendation]
+      properties:
+        signal_type:
+          type: string
+        signal_source:
+          type: string
+        signal_observed_at:
+          type: string
+          format: date-time
+        evidence:
+          type: object
+          additionalProperties: true
+        prediction_type:
+          type: string
+        predicted_probability:
+          type: number
+          minimum: 0
+          maximum: 1
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        horizon_minutes:
+          type: integer
+          minimum: 0
+        model_version:
+          type: string
+        scope_airport:
+          type: string
+        scope_airline:
+          type: string
+        scope_route:
+          type: string
+        recommendation_type:
+          type: string
+        recommendation:
+          type: string
+        rationale:
+          type: string
+        proposed_action:
+          type: string
+        approval_required:
+          type: boolean
+    DecisionAction:
+      type: object
+      required: [decision, actor_id, actor_type, occurred_at]
+      properties:
+        decision:
+          type: string
+          enum: [approved, rejected, executed]
+        action_taken:
+          type: string
+        actor_id:
+          type: string
+        actor_type:
+          type: string
+          enum: [human, agent]
+        notes:
+          type: string
+        external_ref:
+          type: string
+        occurred_at:
+          type: string
+          format: date-time
+    RecordDecisionAction:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approved, rejected, executed]
+        action_taken:
+          type: string
+        notes:
+          type: string
+        external_ref:
+          type: string
+    DecisionOutcome:
+      type: object
+      required: [prediction_result, action_result, occurred_at]
+      properties:
+        prediction_result:
+          type: string
+          enum: [occurred, not_occurred, unknown]
+        action_result:
+          type: string
+          enum: [succeeded, failed, no_action, unknown]
+        actual:
+          type: object
+          additionalProperties: true
+        avoided_cost_minor:
+          type: integer
+          format: int64
+        notes:
+          type: string
+        occurred_at:
+          type: string
+          format: date-time
+    RecordDecisionOutcome:
+      type: object
+      required: [prediction_result, action_result]
+      properties:
+        prediction_result:
+          type: string
+          enum: [occurred, not_occurred, unknown]
+        action_result:
+          type: string
+          enum: [succeeded, failed, no_action, unknown]
+        actual:
+          type: object
+          additionalProperties: true
+        avoided_cost_minor:
+          type: integer
+          format: int64
+        notes:
+          type: string
+    DecisionRecord:
+      allOf:
+        - $ref: "#/components/schemas/CreateDecisionRecord"
+        - type: object
+          required: [id, case_id, state, created_at, updated_at]
+          properties:
+            id:
+              type: string
+              format: uuid
+            case_id:
+              type: string
+              format: uuid
+            state:
+              type: string
+              enum: [proposed, approved, rejected, executed, evaluated]
+            action:
+              $ref: "#/components/schemas/DecisionAction"
+            outcome:
+              $ref: "#/components/schemas/DecisionOutcome"
+            created_at:
+              type: string
+              format: date-time
+            updated_at:
+              type: string
+              format: date-time
+    CaseAuditEvent:
+      type: object
+      required: [id, case_id, type, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        case_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+        actor_id:
+          type: string
+        actor_type:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+    OperationalCaseDetail:
+      type: object
+      required: [case, decisions, audit]
+      properties:
+        case:
+          $ref: "#/components/schemas/OperationalCase"
+        decisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/DecisionRecord"
+        audit:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaseAuditEvent"
+    TrustBreakdown:
+      type: object
+      required: [dimension, value, evaluated, precision, false_positive_rate]
+      properties:
+        dimension:
+          type: string
+          enum: [airport, airline, route]
+        value:
+          type: string
+        evaluated:
+          type: integer
+        precision:
+          type: number
+        false_positive_rate:
+          type: number
+    DecisionTrustMetrics:
+      type: object
+      required: [total_predictions, evaluated_predictions, successful_predictions, false_positives, precision, false_positive_rate, median_lead_time_minutes, executed_actions, successful_actions, action_success_rate, avoided_cost_minor, breakdowns, generated_at]
+      properties:
+        total_predictions:
+          type: integer
+        evaluated_predictions:
+          type: integer
+        successful_predictions:
+          type: integer
+        false_positives:
+          type: integer
+        precision:
+          type: number
+        false_positive_rate:
+          type: number
+        median_lead_time_minutes:
+          type: number
+        executed_actions:
+          type: integer
+        successful_actions:
+          type: integer
+        action_success_rate:
+          type: number
+        avoided_cost_minor:
+          type: integer
+          format: int64
+        breakdowns:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrustBreakdown"
+        generated_at:
+          type: string
+          format: date-time
+    WebhookIntegration:
+      type: object
+      required: [id, name, url, events, enabled, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        url:
+          type: string
+          format: uri
+        events:
+          type: array
+          items:
+            type: string
+            enum: [case.created, case.updated, decision.proposed, decision.approved, decision.rejected, decision.executed, decision.evaluated]
+        enabled:
+          type: boolean
+        last_delivery_status:
+          type: string
+        last_delivery_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CreateWebhookIntegration:
+      type: object
+      required: [name, url, events]
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+          format: uri
+          description: Public HTTPS only; private, loopback, and link-local destinations are rejected.
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+    WebhookIntegrationCreated:
+      type: object
+      required: [integration, signing_secret]
+      properties:
+        integration:
+          $ref: "#/components/schemas/WebhookIntegration"
+        signing_secret:
+          type: string
+          description: Per-integration HMAC secret returned only at creation.
+    WebhookDelivery:
+      type: object
+      required: [id, integration_id, event_type, status, attempted_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        integration_id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+        status:
+          type: string
+          enum: [delivered, failed]
+        status_code:
+          type: integer
+        error:
+          type: string
+        attempted_at:
+          type: string
+          format: date-time
+    LogisticsDisruption:
+      type: object
+      required: [flight, kind, message]
+      properties:
+        flight:
+          $ref: "#/components/schemas/Flight"
+        kind:
+          type: string
+          enum: [delayed, cancelled, diverted, late_inbound]
+        message:
+          type: string
+    Team:
+      type: object
+      required: [id, name, owner_account_id, invite_code, member_count, seat_limit, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        owner_account_id:
+          type: string
+          format: uuid
+        invite_code:
+          type: string
+        member_count:
+          type: integer
+        seat_limit:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+    CreateTeam:
+      type: object
+      properties:
+        name:
+          type: string
+    JoinTeam:
+      type: object
+      required: [invite_code]
+      properties:
+        invite_code:
+          type: string
+    PersonalAccessToken:
+      type: object
+      required: [id, name, created_at]
+      description: Metadata for a long-lived MCP connector token. The plaintext is never retrievable after creation.
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+    UsageSnapshot:
+      type: object
+      required: [day, mcp_reads, mcp_actions, assistant_calls, mcp_daily_read_limit, mcp_daily_action_limit, assistant_daily_limit, entitlements]
+      properties:
+        day:
+          type: string
+          description: UTC calendar day YYYY-MM-DD
+        mcp_reads:
+          type: integer
+        mcp_actions:
+          type: integer
+        assistant_calls:
+          type: integer
+        mcp_daily_read_limit:
+          type: integer
+        mcp_daily_action_limit:
+          type: integer
+        assistant_daily_limit:
+          type: integer
+        entitlements:
+          $ref: "#/components/schemas/Entitlements"
     Error:
       type: object
       required: [error]

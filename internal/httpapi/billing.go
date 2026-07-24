@@ -24,8 +24,8 @@ func createCheckout(service *billing.Service, accountsStore accounts.Store) http
 			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
 			return
 		}
-		if account.Plan == domain.PlanPro {
-			writeError(w, http.StatusConflict, "already_pro", "This account is already on Pro")
+		if domain.IsPaidPlan(account.Plan) {
+			writeError(w, http.StatusConflict, "already_paid", "This account is already on a paid plan")
 			return
 		}
 		principal, _ := auth.PrincipalFromContext(r.Context())
@@ -79,6 +79,27 @@ func devActivatePro(service *billing.Service, accountsStore accounts.Store) http
 		if err != nil {
 			slog.ErrorContext(r.Context(), "dev activate pro", "error", err)
 			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to activate Pro")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"account": updated, "entitlements": updated.Entitlements(0)})
+	}
+}
+
+func devActivateBusiness(service *billing.Service, accountsStore accounts.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if service == nil || !service.DevMode() {
+			writeError(w, http.StatusNotFound, "not_found", "Not found")
+			return
+		}
+		account, ok := accounts.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "A valid identity token is required")
+			return
+		}
+		updated, err := accountsStore.SetPlan(r.Context(), account.ID, domain.PlanBusiness, "dev_customer_biz", "dev_subscription_biz")
+		if err != nil {
+			slog.ErrorContext(r.Context(), "dev activate business", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "Unable to activate Business")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"account": updated, "entitlements": updated.Entitlements(0)})

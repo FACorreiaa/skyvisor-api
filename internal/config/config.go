@@ -4,21 +4,25 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 )
 
 type Config struct {
-	Address           string
-	DatabaseURL       string
-	OIDCIssuerURL     string
-	OIDCAudience      string
-	AviationstackKey  string
-	GoogleAPIKey      string
-	GenAIModel        string
-	AssistantProvider string // "gemini", "openrouter", or "" when disabled
-	AssistantModel    string
-	OpenRouterAPIKey  string
-	OpenRouterBaseURL string
+	Address     string
+	DatabaseURL string
+	// AutoMigrate runs golang-migrate on API process start when true.
+	// Default false: production uses the Helm migrate Job; set true locally.
+	AutoMigrate           bool
+	OIDCIssuerURL         string
+	OIDCAudience          string
+	AviationstackKey      string
+	GoogleAPIKey          string
+	GenAIModel            string
+	AssistantProvider     string // "gemini", "openrouter", or "" when disabled
+	AssistantModel        string
+	OpenRouterAPIKey      string
+	OpenRouterBaseURL     string
 	StripeSecretKey       string
 	StripeWebhookSecret   string
 	StripePriceID         string
@@ -33,12 +37,14 @@ type Config struct {
 	SMTPUsername          string
 	SMTPPassword          string
 	SMTPFrom              string
+	ResendAPIKey          string
 	APNSKeyPath           string
 	APNSKeyPEM            string
 	APNSKeyID             string
 	APNSTeamID            string
 	APNSTopic             string
 	APNSProduction        bool
+	WebhookSigningKey     string
 	ReadHeaderTimeout     time.Duration
 	ReadTimeout           time.Duration
 	WriteTimeout          time.Duration
@@ -47,13 +53,14 @@ type Config struct {
 
 func Load() (Config, error) {
 	cfg := Config{
-		Address:             value("ADDR", "127.0.0.1:8080"),
-		DatabaseURL:         os.Getenv("DATABASE_URL"),
-		OIDCIssuerURL:       os.Getenv("OIDC_ISSUER_URL"),
-		OIDCAudience:        os.Getenv("OIDC_AUDIENCE"),
-		AviationstackKey:    os.Getenv("AVIATIONSTACK_API_KEY"),
-		GoogleAPIKey:        os.Getenv("GOOGLE_API_KEY"),
-		GenAIModel:          value("GENAI_MODEL", "gemini-2.5-flash"),
+		Address:               value("ADDR", "127.0.0.1:8080"),
+		DatabaseURL:           os.Getenv("DATABASE_URL"),
+		AutoMigrate:           envTruthy("AUTO_MIGRATE"),
+		OIDCIssuerURL:         os.Getenv("OIDC_ISSUER_URL"),
+		OIDCAudience:          os.Getenv("OIDC_AUDIENCE"),
+		AviationstackKey:      os.Getenv("AVIATIONSTACK_API_KEY"),
+		GoogleAPIKey:          os.Getenv("GOOGLE_API_KEY"),
+		GenAIModel:            value("GENAI_MODEL", "gemini-2.5-flash"),
 		StripeSecretKey:       os.Getenv("STRIPE_SECRET_KEY"),
 		StripeWebhookSecret:   os.Getenv("STRIPE_WEBHOOK_SECRET"),
 		StripePriceID:         os.Getenv("STRIPE_PRICE_ID"),
@@ -64,6 +71,7 @@ func Load() (Config, error) {
 		BillingDevMode:        os.Getenv("BILLING_DEV_MODE") == "true" || os.Getenv("BILLING_DEV_MODE") == "1",
 		WatchPollInterval:     45 * time.Second,
 		SMTPHost:              os.Getenv("SMTP_HOST"),
+		ResendAPIKey:          os.Getenv("RESEND_API_KEY"),
 		SMTPPort:              value("SMTP_PORT", "587"),
 		SMTPUsername:          os.Getenv("SMTP_USERNAME"),
 		SMTPPassword:          os.Getenv("SMTP_PASSWORD"),
@@ -74,8 +82,9 @@ func Load() (Config, error) {
 		APNSTeamID:            os.Getenv("APNS_TEAM_ID"),
 		APNSTopic:             os.Getenv("APNS_TOPIC"),
 		APNSProduction:        os.Getenv("APNS_PRODUCTION") == "true" || os.Getenv("APNS_PRODUCTION") == "1",
+		WebhookSigningKey:     os.Getenv("WEBHOOK_SIGNING_KEY"),
 		ReadHeaderTimeout:     5 * time.Second,
-		ReadTimeout:         10 * time.Second,
+		ReadTimeout:           10 * time.Second,
 		// Streaming responses such as SSE manage their own lifecycle, so an
 		// absolute server write deadline would terminate healthy connections.
 		WriteTimeout: 0,
@@ -140,4 +149,14 @@ func value(key, fallback string) string {
 		return current
 	}
 	return fallback
+}
+
+// envTruthy is true for 1/true/yes/on (case-insensitive). Empty is false.
+func envTruthy(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }

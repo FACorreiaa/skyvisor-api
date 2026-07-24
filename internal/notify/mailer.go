@@ -24,16 +24,21 @@ type Alert struct {
 	Body    string
 }
 
-// Config holds optional SMTP settings. When Host is empty the log mailer is used.
+// Config holds optional delivery settings. Precedence: Resend when
+// ResendAPIKey is set, then SMTP when Host is set, else the log mailer.
 type Config struct {
-	Host     string
-	Port     string
-	Username string
-	Password string
-	From     string
+	Host         string
+	Port         string
+	Username     string
+	Password     string
+	From         string
+	ResendAPIKey string
 }
 
 func New(cfg Config) Mailer {
+	if strings.TrimSpace(cfg.ResendAPIKey) != "" && strings.TrimSpace(cfg.From) != "" {
+		return NewResend(cfg.ResendAPIKey, cfg.From)
+	}
 	if strings.TrimSpace(cfg.Host) == "" || strings.TrimSpace(cfg.From) == "" {
 		return LogMailer{}
 	}

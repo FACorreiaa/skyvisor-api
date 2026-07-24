@@ -23,6 +23,7 @@ const StatusStopped = "stopped"
 
 type Store interface {
 	List(context.Context, string) ([]domain.Watch, error)
+	ListByTeam(context.Context, string) ([]domain.Watch, error)
 	Create(context.Context, string, domain.CreateWatch, *domain.Flight) (domain.Watch, error)
 	Delete(context.Context, string, string) error
 	CountActive(context.Context, string) (int, error)
@@ -74,6 +75,33 @@ func (s *MemoryStore) List(_ context.Context, accountID string) ([]domain.Watch,
 	return items, nil
 }
 
+func (s *MemoryStore) ListByTeam(_ context.Context, teamID string) ([]domain.Watch, error) {
+	teamID = strings.TrimSpace(teamID)
+	if teamID == "" {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := make([]domain.Watch, 0)
+	for _, accountWatches := range s.watches {
+		for _, item := range accountWatches {
+			if item.Status != StatusActive || item.TeamID != teamID {
+				continue
+			}
+			watch := item.Watch
+			if item.Snapshot != nil {
+				copyFlight := *item.Snapshot
+				watch.Flight = &copyFlight
+			}
+			items = append(items, watch)
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].CreatedAt.After(items[j].CreatedAt)
+	})
+	return items, nil
+}
+
 func (s *MemoryStore) Create(_ context.Context, accountID string, input domain.CreateWatch, flight *domain.Flight) (domain.Watch, error) {
 	if strings.TrimSpace(accountID) == "" {
 		return domain.Watch{}, ErrInvalidAccount
@@ -83,6 +111,7 @@ func (s *MemoryStore) Create(_ context.Context, accountID string, input domain.C
 		ID:           uuid.NewString(),
 		FlightNumber: input.FlightNumber,
 		TripID:       input.TripID,
+		TeamID:       strings.TrimSpace(input.TeamID),
 		Status:       StatusActive,
 		Flight:       flight,
 		CreatedAt:    now,

@@ -168,13 +168,13 @@ type providerFlight struct {
 		IATA string `json:"iata"`
 	} `json:"flight"`
 	Departure struct {
-		IATA      string          `json:"iata"`
-		Terminal  string          `json:"terminal"`
-		Gate      flexibleString  `json:"gate"`
-		Delay     *int            `json:"delay"`
-		Scheduled flexibleTime    `json:"scheduled"`
-		Estimated flexibleTime    `json:"estimated"`
-		Actual    flexibleTime    `json:"actual"`
+		IATA      string         `json:"iata"`
+		Terminal  string         `json:"terminal"`
+		Gate      flexibleString `json:"gate"`
+		Delay     *int           `json:"delay"`
+		Scheduled flexibleTime   `json:"scheduled"`
+		Estimated flexibleTime   `json:"estimated"`
+		Actual    flexibleTime   `json:"actual"`
 	} `json:"departure"`
 	Arrival struct {
 		IATA      string         `json:"iata"`
@@ -191,16 +191,20 @@ type providerFlight struct {
 		IATA         string `json:"iata"`
 	} `json:"aircraft"`
 	Live *struct {
-		Latitude  float64       `json:"latitude"`
-		Longitude float64       `json:"longitude"`
-		Altitude  float64       `json:"altitude"`
-		Speed     float64       `json:"speed_horizontal"`
-		IsGround  bool          `json:"is_ground"`
-		Updated   flexibleTime  `json:"updated"`
+		Latitude  float64      `json:"latitude"`
+		Longitude float64      `json:"longitude"`
+		Altitude  float64      `json:"altitude"`
+		Speed     float64      `json:"speed_horizontal"`
+		IsGround  bool         `json:"is_ground"`
+		Updated   flexibleTime `json:"updated"`
 	} `json:"live"`
 }
 
 func mapProviderFlight(record providerFlight, now time.Time) domain.Flight {
+	observedAt := now.UTC()
+	if record.Live != nil && !record.Live.Updated.Time.IsZero() {
+		observedAt = record.Live.Updated.Time.UTC()
+	}
 	flight := domain.Flight{
 		Number:                record.Flight.IATA,
 		Status:                record.Status,
@@ -221,7 +225,26 @@ func mapProviderFlight(record providerFlight, now time.Time) domain.Flight {
 		ActualArrival:         record.Arrival.Actual.Time,
 		AircraftRegistration:  strings.TrimSpace(record.Aircraft.Registration),
 		AircraftIATA:          strings.TrimSpace(record.Aircraft.IATA),
-		UpdatedAt:             now,
+		Provenance: &domain.SourceProvenance{
+			Provider:   "aviationstack",
+			Product:    "flights",
+			ObservedAt: observedAt,
+			IngestedAt: now.UTC(),
+		},
+		Freshness: &domain.DataFreshness{
+			Status:     "fresh",
+			ObservedAt: observedAt,
+			StaleAfter: int((2 * time.Minute).Seconds()),
+		},
+		UpdatedAt: now.UTC(),
+	}
+	age := now.Sub(observedAt)
+	if age < 0 {
+		age = 0
+	}
+	flight.Freshness.AgeSeconds = int(age.Seconds())
+	if age > 2*time.Minute {
+		flight.Freshness.Status = "stale"
 	}
 	if record.Live != nil && (record.Live.Latitude != 0 || record.Live.Longitude != 0) {
 		flight.Live = &domain.FlightLive{
@@ -318,4 +341,39 @@ func (s StaticSource) Flight(_ context.Context, number string) (domain.Flight, e
 		flight.UpdatedAt = time.Now().UTC()
 	}
 	return flight, nil
+}
+
+func (s StaticSource) ListFlights(_ context.Context, q ListQuery) ([]domain.Flight, error) {
+	out := make([]domain.Flight, 0, len(s.Flights))
+	dep := strings.ToUpper(strings.TrimSpace(q.DepIATA))
+	arr := strings.ToUpper(strings.TrimSpace(q.ArrIATA))
+	airline := strings.ToUpper(strings.TrimSpace(q.Airline))
+	status := strings.ToLower(strings.TrimSpace(q.Status))
+	for _, flight := range s.Flights {
+		if airline != "" && !strings.HasPrefix(strings.ToUpper(flight.Number), airline) {
+			continue
+		}
+		if dep != "" && !strings.EqualFold(flight.DepartureIATA, dep) {
+			continue
+		}
+		if arr != "" && !strings.EqualFold(flight.ArrivalIATA, arr) {
+			continue
+		}
+		if status != "" && !strings.EqualFold(flight.Status, status) {
+			continue
+		}
+		copyFlight := flight
+		if copyFlight.UpdatedAt.IsZero() {
+			copyFlight.UpdatedAt = time.Now().UTC()
+		}
+		out = append(out, copyFlight)
+	}
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

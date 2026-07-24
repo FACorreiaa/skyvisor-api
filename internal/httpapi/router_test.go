@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/billing"
 	"github.com/FACorreiaa/skyvisor-api/internal/devices"
 	"github.com/FACorreiaa/skyvisor-api/internal/domain"
+	"github.com/FACorreiaa/skyvisor-api/internal/operations"
 	"github.com/FACorreiaa/skyvisor-api/internal/shares"
 	"github.com/FACorreiaa/skyvisor-api/internal/trips"
 	"github.com/FACorreiaa/skyvisor-api/internal/watches"
@@ -72,17 +74,80 @@ func testRouter() http.Handler {
 
 func testRouterWithFlights(flights aviation.Source) http.Handler {
 	return New(Dependencies{
-		Auth:     fakeVerifier{},
-		Accounts: accounts.NewMemoryStore(),
-		Trips:    trips.NewMemoryStore(),
-		Watches:  watches.NewMemoryStore(),
-		Shares:   shares.NewMemoryStore(),
-		Devices:  devices.NewMemoryStore(),
-		Flights:  flights,
-		Importer: fakeImporter{},
-		Billing:  billing.New(billing.Config{DevMode: true}),
-		Ready:    func(context.Context) error { return nil },
+		Auth:       fakeVerifier{},
+		Accounts:   accounts.NewMemoryStore(),
+		Trips:      trips.NewMemoryStore(),
+		Watches:    watches.NewMemoryStore(),
+		Shares:     shares.NewMemoryStore(),
+		Devices:    devices.NewMemoryStore(),
+		Operations: operations.NewMemoryStore(),
+		Flights:    flights,
+		Importer:   fakeImporter{},
+		Billing:    billing.New(billing.Config{DevMode: true}),
+		Ready:      func(context.Context) error { return nil },
 	})
+}
+
+func TestOperationalCaseDecisionLoopIsBusinessGatedAndScoped(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	blocked := httptest.NewRecorder()
+	router.ServeHTTP(blocked, authenticatedRequest(http.MethodPost, "/v1/operations/cases", `{"kind":"shipment","reference":"AWB-1","title":"Cold chain"}`, "alice-token"))
+	if blocked.Code != http.StatusPaymentRequired {
+		t.Fatalf("free create status = %d body=%s", blocked.Code, blocked.Body.String())
+	}
+
+	upgrade := httptest.NewRecorder()
+	router.ServeHTTP(upgrade, authenticatedRequest(http.MethodPost, "/v1/billing/dev-activate-business", "", "alice-token"))
+	if upgrade.Code != http.StatusOK {
+		t.Fatalf("business upgrade status = %d body=%s", upgrade.Code, upgrade.Body.String())
+	}
+
+	created := httptest.NewRecorder()
+	router.ServeHTTP(created, authenticatedRequest(http.MethodPost, "/v1/operations/cases", `{"kind":"shipment","reference":"AWB-1","title":"Cold chain","flight_numbers":["tp1363"],"failure_cost_minor":250000,"sla_currency":"EUR"}`, "alice-token"))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create case status = %d body=%s", created.Code, created.Body.String())
+	}
+	var operationalCase domain.OperationalCase
+	if err := json.Unmarshal(created.Body.Bytes(), &operationalCase); err != nil {
+		t.Fatalf("decode case: %v", err)
+	}
+
+	bob := httptest.NewRecorder()
+	router.ServeHTTP(bob, authenticatedRequest(http.MethodGet, "/v1/operations/cases/"+operationalCase.ID, "", "bob-token"))
+	if bob.Code != http.StatusPaymentRequired {
+		t.Fatalf("non-business cross-account status = %d", bob.Code)
+	}
+
+	probability := "0.82"
+	decisionResponse := httptest.NewRecorder()
+	router.ServeHTTP(decisionResponse, authenticatedRequest(http.MethodPost, "/v1/operations/cases/"+operationalCase.ID+"/decisions", `{"signal_type":"late_inbound","signal_source":"aviationstack","prediction_type":"handoff_failure","predicted_probability":`+probability+`,"confidence":0.76,"recommendation_type":"reroute","recommendation":"Use approved alternative","approval_required":true}`, "alice-token"))
+	if decisionResponse.Code != http.StatusCreated {
+		t.Fatalf("create decision status = %d body=%s", decisionResponse.Code, decisionResponse.Body.String())
+	}
+	var decision domain.DecisionRecord
+	if err := json.Unmarshal(decisionResponse.Body.Bytes(), &decision); err != nil {
+		t.Fatalf("decode decision: %v", err)
+	}
+
+	executeEarly := httptest.NewRecorder()
+	router.ServeHTTP(executeEarly, authenticatedRequest(http.MethodPost, "/v1/operations/cases/"+operationalCase.ID+"/decisions/"+decision.ID+"/action", `{"decision":"executed"}`, "alice-token"))
+	if executeEarly.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unapproved execution status = %d body=%s", executeEarly.Code, executeEarly.Body.String())
+	}
+
+	approve := httptest.NewRecorder()
+	router.ServeHTTP(approve, authenticatedRequest(http.MethodPost, "/v1/operations/cases/"+operationalCase.ID+"/decisions/"+decision.ID+"/action", `{"decision":"approved"}`, "alice-token"))
+	if approve.Code != http.StatusOK {
+		t.Fatalf("approve status = %d body=%s", approve.Code, approve.Body.String())
+	}
+
+	detail := httptest.NewRecorder()
+	router.ServeHTTP(detail, authenticatedRequest(http.MethodGet, "/v1/operations/cases/"+operationalCase.ID, "", "alice-token"))
+	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), `"type":"decision.approved"`) {
+		t.Fatalf("case detail status/body = %d %s", detail.Code, detail.Body.String())
+	}
 }
 
 func authenticatedRequest(method, target, body, token string) *http.Request {
@@ -152,6 +217,51 @@ func TestHealthAndAuthentication(t *testing.T) {
 	}
 	if second.Account.ID != first.Account.ID {
 		t.Fatalf("account ID changed between requests: %q then %q", first.Account.ID, second.Account.ID)
+	}
+}
+
+func TestOperationsDashboardIsAuthenticatedAndAccountScoped(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	unauthorized := httptest.NewRecorder()
+	router.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/v1/operations/dashboard", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d", unauthorized.Code)
+	}
+
+	createWatch := httptest.NewRecorder()
+	router.ServeHTTP(createWatch, authenticatedRequest(
+		http.MethodPost,
+		"/v1/watches",
+		`{"flight_number":"TP1363"}`,
+		"alice-token",
+	))
+	if createWatch.Code != http.StatusCreated {
+		t.Fatalf("create watch status = %d, body = %s", createWatch.Code, createWatch.Body.String())
+	}
+
+	alice := httptest.NewRecorder()
+	router.ServeHTTP(alice, authenticatedRequest(http.MethodGet, "/v1/operations/dashboard", "", "alice-token"))
+	if alice.Code != http.StatusOK {
+		t.Fatalf("alice dashboard status = %d, body = %s", alice.Code, alice.Body.String())
+	}
+	var aliceDashboard domain.OperationsDashboard
+	if err := json.Unmarshal(alice.Body.Bytes(), &aliceDashboard); err != nil {
+		t.Fatalf("decode alice dashboard: %v", err)
+	}
+	if aliceDashboard.Summary.ActiveWatches != 1 || len(aliceDashboard.Watches) != 1 {
+		t.Fatalf("alice dashboard = %#v", aliceDashboard)
+	}
+
+	bob := httptest.NewRecorder()
+	router.ServeHTTP(bob, authenticatedRequest(http.MethodGet, "/v1/operations/dashboard", "", "bob-token"))
+	var bobDashboard domain.OperationsDashboard
+	if err := json.Unmarshal(bob.Body.Bytes(), &bobDashboard); err != nil {
+		t.Fatalf("decode bob dashboard: %v", err)
+	}
+	if bobDashboard.Summary.ActiveWatches != 0 || len(bobDashboard.Watches) != 0 {
+		t.Fatalf("bob saw alice operations: %#v", bobDashboard)
 	}
 }
 
@@ -349,15 +459,30 @@ func TestWatchesAndSoftPaywall(t *testing.T) {
 		t.Fatalf("created watch = %#v", first)
 	}
 
-	second := httptest.NewRecorder()
-	router.ServeHTTP(second, authenticatedRequest(
+	// Fill remaining free slots (FreeWatchLimit inclusive of the first watch).
+	for i := 1; i < domain.FreeWatchLimit; i++ {
+		flight := fmt.Sprintf("AA%03d", i)
+		fill := httptest.NewRecorder()
+		router.ServeHTTP(fill, authenticatedRequest(
+			http.MethodPost,
+			"/v1/watches",
+			fmt.Sprintf(`{"flight_number":%q}`, flight),
+			"alice-token",
+		))
+		if fill.Code != http.StatusCreated {
+			t.Fatalf("fill watch %s status = %d, body = %s", flight, fill.Code, fill.Body.String())
+		}
+	}
+
+	blocked := httptest.NewRecorder()
+	router.ServeHTTP(blocked, authenticatedRequest(
 		http.MethodPost,
 		"/v1/watches",
 		`{"flight_number":"BA492"}`,
 		"alice-token",
 	))
-	if second.Code != http.StatusPaymentRequired {
-		t.Fatalf("second watch status = %d, body = %s", second.Code, second.Body.String())
+	if blocked.Code != http.StatusPaymentRequired {
+		t.Fatalf("over-limit watch status = %d, body = %s", blocked.Code, blocked.Body.String())
 	}
 
 	upgrade := httptest.NewRecorder()
@@ -374,7 +499,7 @@ func TestWatchesAndSoftPaywall(t *testing.T) {
 		"alice-token",
 	))
 	if allowed.Code != http.StatusCreated {
-		t.Fatalf("pro second watch status = %d, body = %s", allowed.Code, allowed.Body.String())
+		t.Fatalf("pro watch status = %d, body = %s", allowed.Code, allowed.Body.String())
 	}
 
 	list := httptest.NewRecorder()
@@ -388,8 +513,9 @@ func TestWatchesAndSoftPaywall(t *testing.T) {
 	if err := json.Unmarshal(list.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
-	if len(payload.Data) != 2 {
-		t.Fatalf("watch count = %d, want 2", len(payload.Data))
+	wantCount := domain.FreeWatchLimit + 1
+	if len(payload.Data) != wantCount {
+		t.Fatalf("watch count = %d, want %d", len(payload.Data), wantCount)
 	}
 
 	me := httptest.NewRecorder()
@@ -440,10 +566,10 @@ func TestTripAutoWatchAndConnectionRisk(t *testing.T) {
 	if err := json.Unmarshal(create.Body.Bytes(), &trip); err != nil {
 		t.Fatalf("decode trip: %v", err)
 	}
-	if trip.AutoWatches == nil || len(trip.AutoWatches.Started) != 1 || trip.AutoWatches.Started[0] != "TP1363" {
+	if trip.AutoWatches == nil || len(trip.AutoWatches.Started) != 2 {
 		t.Fatalf("auto watches = %#v", trip.AutoWatches)
 	}
-	if len(trip.AutoWatches.Skipped) != 1 || trip.AutoWatches.Skipped[0].Reason != "watch_limit_reached" {
+	if len(trip.AutoWatches.Skipped) != 0 {
 		t.Fatalf("skipped = %#v", trip.AutoWatches.Skipped)
 	}
 	if len(trip.Connections) != 1 || trip.Connections[0].Risk != domain.RiskMissLikely {
@@ -462,6 +588,66 @@ func TestTripAutoWatchAndConnectionRisk(t *testing.T) {
 	}
 	if !strings.Contains(prefs.Body.String(), `"email_alerts":false`) {
 		t.Fatalf("preferences body = %s", prefs.Body.String())
+	}
+}
+
+func TestTripWhatIf(t *testing.T) {
+	t.Parallel()
+	router := testRouter()
+
+	create := httptest.NewRecorder()
+	router.ServeHTTP(create, authenticatedRequest(
+		http.MethodPost,
+		"/v1/trips",
+		`{"name":"WhatIf","segments":[
+			{"flight_number":"TP1363","departure_iata":"LIS","arrival_iata":"LHR","departs_at":"2026-08-10T10:00:00Z","arrives_at":"2026-08-10T12:00:00Z"},
+			{"flight_number":"BA492","departure_iata":"LHR","arrival_iata":"CDG","departs_at":"2026-08-10T14:00:00Z","arrives_at":"2026-08-10T16:00:00Z"}
+		]}`,
+		"alice-token",
+	))
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body=%s", create.Code, create.Body.String())
+	}
+	var trip domain.Trip
+	if err := json.Unmarshal(create.Body.Bytes(), &trip); err != nil {
+		t.Fatalf("decode trip: %v", err)
+	}
+	if len(trip.Connections) != 1 || trip.Connections[0].Risk != domain.RiskOK {
+		t.Fatalf("baseline connections = %#v", trip.Connections)
+	}
+
+	whatIf := httptest.NewRecorder()
+	router.ServeHTTP(whatIf, authenticatedRequest(
+		http.MethodPost,
+		"/v1/trips/"+trip.ID+"/what-if",
+		`{"segment_index":0,"delay_arrival_minutes":90}`,
+		"alice-token",
+	))
+	if whatIf.Code != http.StatusOK {
+		t.Fatalf("what-if status = %d body=%s", whatIf.Code, whatIf.Body.String())
+	}
+	var result domain.WhatIfResult
+	if err := json.Unmarshal(whatIf.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode what-if: %v", err)
+	}
+	if len(result.Trip.Connections) != 1 || result.Trip.Connections[0].Risk != domain.RiskMissLikely {
+		t.Fatalf("scenario connections = %#v", result.Trip.Connections)
+	}
+	if result.Summary == "" {
+		t.Fatal("expected summary")
+	}
+
+	reload := httptest.NewRecorder()
+	router.ServeHTTP(reload, authenticatedRequest(http.MethodGet, "/v1/trips/"+trip.ID, "", "alice-token"))
+	if reload.Code != http.StatusOK {
+		t.Fatalf("reload status = %d body=%s", reload.Code, reload.Body.String())
+	}
+	var stored domain.Trip
+	if err := json.Unmarshal(reload.Body.Bytes(), &stored); err != nil {
+		t.Fatalf("decode stored: %v", err)
+	}
+	if len(stored.Connections) != 1 || stored.Connections[0].Risk != domain.RiskOK {
+		t.Fatalf("persisted trip mutated: %#v", stored.Connections)
 	}
 }
 
@@ -508,5 +694,85 @@ func TestShareLinkAndDeviceRegistration(t *testing.T) {
 	))
 	if device.Code != http.StatusCreated {
 		t.Fatalf("register device = %d %s", device.Code, device.Body.String())
+	}
+}
+
+func TestAirportBoard(t *testing.T) {
+	t.Parallel()
+	router := testRouterWithFlights(aviation.StaticSource{
+		Flights: map[string]domain.Flight{
+			"TP1363": {Number: "TP1363", Status: "scheduled", Airline: "TAP", DepartureIATA: "LIS", ArrivalIATA: "LHR"},
+			"BA492":  {Number: "BA492", Status: "active", Airline: "BA", DepartureIATA: "LHR", ArrivalIATA: "LIS"},
+		},
+	})
+
+	bad := httptest.NewRecorder()
+	router.ServeHTTP(bad, authenticatedRequest(http.MethodGet, "/v1/airports/LISBON/board", "", "alice-token"))
+	if bad.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("bad iata status = %d body=%s", bad.Code, bad.Body.String())
+	}
+
+	ok := httptest.NewRecorder()
+	router.ServeHTTP(ok, authenticatedRequest(http.MethodGet, "/v1/airports/lis/board?direction=both", "", "alice-token"))
+	if ok.Code != http.StatusOK {
+		t.Fatalf("board status = %d body=%s", ok.Code, ok.Body.String())
+	}
+	var board domain.AirportBoard
+	if err := json.Unmarshal(ok.Body.Bytes(), &board); err != nil {
+		t.Fatalf("decode board: %v", err)
+	}
+	if board.IATA != "LIS" || len(board.Arrivals) != 1 || len(board.Departures) != 1 {
+		t.Fatalf("board = %#v", board)
+	}
+}
+
+func TestAnalyticsAndExportPaywall(t *testing.T) {
+	t.Parallel()
+	d20 := 20
+	router := testRouterWithFlights(aviation.StaticSource{
+		Flights: map[string]domain.Flight{
+			"TP1": {Number: "TP1", Status: "landed", DepartureIATA: "LIS", ArrivalIATA: "OPO", DepartureDelayMinutes: &d20},
+			"TP2": {Number: "TP2", Status: "landed", DepartureIATA: "LIS", ArrivalIATA: "MAD"},
+		},
+	})
+
+	missing := httptest.NewRecorder()
+	router.ServeHTTP(missing, authenticatedRequest(http.MethodGet, "/v1/analytics", "", "alice-token"))
+	if missing.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("missing filter status = %d", missing.Code)
+	}
+
+	free := httptest.NewRecorder()
+	router.ServeHTTP(free, authenticatedRequest(http.MethodGet, "/v1/analytics?airline=TP&window_days=30", "", "alice-token"))
+	if free.Code != http.StatusOK {
+		t.Fatalf("analytics status = %d body=%s", free.Code, free.Body.String())
+	}
+	var report domain.AnalyticsReport
+	if err := json.Unmarshal(free.Body.Bytes(), &report); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !report.WindowCapped || report.CanExport || report.WindowDays != domain.FreeAnalyticsWindowDays {
+		t.Fatalf("free report = %#v", report)
+	}
+
+	blocked := httptest.NewRecorder()
+	router.ServeHTTP(blocked, authenticatedRequest(http.MethodGet, "/v1/analytics/export.csv?airline=TP", "", "alice-token"))
+	if blocked.Code != http.StatusPaymentRequired {
+		t.Fatalf("export status = %d body=%s", blocked.Code, blocked.Body.String())
+	}
+
+	upgrade := httptest.NewRecorder()
+	router.ServeHTTP(upgrade, authenticatedRequest(http.MethodPost, "/v1/billing/dev-activate-pro", "", "alice-token"))
+	if upgrade.Code != http.StatusOK {
+		t.Fatalf("upgrade = %d", upgrade.Code)
+	}
+
+	csv := httptest.NewRecorder()
+	router.ServeHTTP(csv, authenticatedRequest(http.MethodGet, "/v1/analytics/export.csv?airline=TP", "", "alice-token"))
+	if csv.Code != http.StatusOK {
+		t.Fatalf("pro export = %d body=%s", csv.Code, csv.Body.String())
+	}
+	if !strings.Contains(csv.Body.String(), "on_time_percent") {
+		t.Fatalf("csv body = %s", csv.Body.String())
 	}
 }

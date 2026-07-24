@@ -23,7 +23,7 @@ func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
 
 func (s *PostgresStore) List(ctx context.Context, accountID string) ([]domain.Watch, error) {
 	rows, err := s.pool.Query(ctx, `
-		select id::text, flight_number, coalesce(trip_id::text, ''), status,
+		select id::text, flight_number, coalesce(trip_id::text, ''), coalesce(team_id::text, ''), status,
 		       last_snapshot, coalesce(last_event_type, ''), coalesce(last_event_at, to_timestamp(0)),
 		       created_at, updated_at
 		from watches
@@ -46,12 +46,42 @@ func (s *PostgresStore) List(ctx context.Context, accountID string) ([]domain.Wa
 	return items, rows.Err()
 }
 
+func (s *PostgresStore) ListByTeam(ctx context.Context, teamID string) ([]domain.Watch, error) {
+	teamID = strings.TrimSpace(teamID)
+	if teamID == "" {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		select id::text, flight_number, coalesce(trip_id::text, ''), coalesce(team_id::text, ''), status,
+		       last_snapshot, coalesce(last_event_type, ''), coalesce(last_event_at, to_timestamp(0)),
+		       created_at, updated_at
+		from watches
+		where team_id = $1 and status = $2
+		order by created_at desc, id desc
+	`, teamID, StatusActive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []domain.Watch
+	for rows.Next() {
+		watch, err := scanWatch(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, watch)
+	}
+	return items, rows.Err()
+}
+
 func (s *PostgresStore) Create(ctx context.Context, accountID string, input domain.CreateWatch, flight *domain.Flight) (domain.Watch, error) {
 	now := s.now().UTC()
 	watch := domain.Watch{
 		ID:           uuid.NewString(),
 		FlightNumber: input.FlightNumber,
 		TripID:       input.TripID,
+		TeamID:       strings.TrimSpace(input.TeamID),
 		Status:       StatusActive,
 		Flight:       flight,
 		CreatedAt:    now,
@@ -69,10 +99,14 @@ func (s *PostgresStore) Create(ctx context.Context, accountID string, input doma
 	if input.TripID != "" {
 		tripID = input.TripID
 	}
+	var teamID any
+	if watch.TeamID != "" {
+		teamID = watch.TeamID
+	}
 	_, err := s.pool.Exec(ctx, `
-		insert into watches (id, account_id, flight_number, trip_id, status, last_snapshot, created_at, updated_at)
-		values ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, watch.ID, accountID, input.FlightNumber, tripID, StatusActive, snapshot, now, now)
+		insert into watches (id, account_id, flight_number, trip_id, team_id, status, last_snapshot, created_at, updated_at)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, watch.ID, accountID, input.FlightNumber, tripID, teamID, StatusActive, snapshot, now, now)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return domain.Watch{}, ErrAlreadyWatching
@@ -176,16 +210,18 @@ type scannable interface {
 func scanWatch(row scannable) (domain.Watch, error) {
 	var watch domain.Watch
 	var tripID string
+	var teamID string
 	var raw []byte
 	var lastEventAt time.Time
 	if err := row.Scan(
-		&watch.ID, &watch.FlightNumber, &tripID, &watch.Status,
+		&watch.ID, &watch.FlightNumber, &tripID, &teamID, &watch.Status,
 		&raw, &watch.LastEventType, &lastEventAt,
 		&watch.CreatedAt, &watch.UpdatedAt,
 	); err != nil {
 		return domain.Watch{}, err
 	}
 	watch.TripID = tripID
+	watch.TeamID = teamID
 	if !lastEventAt.IsZero() && lastEventAt.Unix() > 0 {
 		watch.LastEventAt = lastEventAt
 	}

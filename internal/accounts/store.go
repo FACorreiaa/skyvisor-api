@@ -37,19 +37,51 @@ type Account struct {
 
 func (a Account) Entitlements(activeWatches int) domain.Entitlements {
 	limit := a.WatchLimit
-	if a.Plan == domain.PlanPro {
+	if domain.IsPaidPlan(a.Plan) {
 		limit = -1
 	} else if limit <= 0 {
 		limit = domain.FreeWatchLimit
 	}
 	canCreate := limit < 0 || activeWatches < limit
+	windowDays := domain.FreeAnalyticsWindowDays
+	canExport := false
+	if domain.IsPaidPlan(a.Plan) {
+		windowDays = domain.ProAnalyticsWindowDays
+		canExport = true
+	}
+	canLogistics := a.Plan == domain.PlanBusiness
+	canTeam := a.Plan == domain.PlanBusiness
+	seatLimit := 0
+	if canTeam {
+		seatLimit = domain.BusinessTeamSeatLimit
+	}
+	mcpRead, mcpAction, assistant := usageLimitsForPlan(a.Plan)
 	return domain.Entitlements{
-		Plan:             a.Plan,
-		WatchLimit:       limit,
-		ActiveWatches:    activeWatches,
-		CanCreateWatch:   canCreate,
-		ProTrialEligible: !a.ProTrialUsed && a.Plan == domain.PlanFree,
-		EmailAlerts:      a.EmailAlerts,
+		Plan:                a.Plan,
+		WatchLimit:          limit,
+		ActiveWatches:       activeWatches,
+		CanCreateWatch:      canCreate,
+		ProTrialEligible:    !a.ProTrialUsed && a.Plan == domain.PlanFree,
+		EmailAlerts:         a.EmailAlerts,
+		AnalyticsWindowDays: windowDays,
+		CanExportAnalytics:  canExport,
+		CanAccessLogistics:  canLogistics,
+		CanTeamShare:        canTeam,
+		TeamSeatLimit:       seatLimit,
+		MCPDailyReadLimit:   mcpRead,
+		MCPDailyActionLimit: mcpAction,
+		AssistantDailyLimit: assistant,
+	}
+}
+
+func usageLimitsForPlan(plan domain.Plan) (mcpRead, mcpAction, assistant int) {
+	switch plan {
+	case domain.PlanBusiness:
+		return domain.BusinessMCPDailyReadLimit, domain.BusinessMCPDailyActionLimit, domain.BusinessAssistantDailyLimit
+	case domain.PlanPro:
+		return domain.ProMCPDailyReadLimit, domain.ProMCPDailyActionLimit, domain.ProAssistantDailyLimit
+	default:
+		return domain.FreeMCPDailyReadLimit, domain.FreeMCPDailyActionLimit, domain.FreeAssistantDailyLimit
 	}
 }
 
@@ -146,7 +178,7 @@ func (s *MemoryStore) SetPlan(_ context.Context, id string, plan domain.Plan, cu
 		return Account{}, ErrNotFound
 	}
 	account.Plan = plan
-	if plan == domain.PlanPro {
+	if domain.IsPaidPlan(plan) {
 		account.WatchLimit = -1
 	} else {
 		account.WatchLimit = domain.FreeWatchLimit

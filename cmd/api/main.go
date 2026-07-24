@@ -18,13 +18,20 @@ import (
 	"github.com/FACorreiaa/skyvisor-api/internal/aviation"
 	"github.com/FACorreiaa/skyvisor-api/internal/billing"
 	"github.com/FACorreiaa/skyvisor-api/internal/config"
+	"github.com/FACorreiaa/skyvisor-api/internal/database"
 	"github.com/FACorreiaa/skyvisor-api/internal/devices"
 	"github.com/FACorreiaa/skyvisor-api/internal/events"
 	"github.com/FACorreiaa/skyvisor-api/internal/httpapi"
+	"github.com/FACorreiaa/skyvisor-api/internal/integrations"
 	"github.com/FACorreiaa/skyvisor-api/internal/notify"
+	"github.com/FACorreiaa/skyvisor-api/internal/operations"
+	"github.com/FACorreiaa/skyvisor-api/internal/pats"
 	"github.com/FACorreiaa/skyvisor-api/internal/push"
 	"github.com/FACorreiaa/skyvisor-api/internal/shares"
+	"github.com/FACorreiaa/skyvisor-api/internal/teams"
+	"github.com/FACorreiaa/skyvisor-api/internal/telemetry"
 	"github.com/FACorreiaa/skyvisor-api/internal/trips"
+	"github.com/FACorreiaa/skyvisor-api/internal/usage"
 	"github.com/FACorreiaa/skyvisor-api/internal/watches"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -34,6 +41,24 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
+
+	shutdownTracing, err := telemetry.SetupTracing(ctx, "skyvisor-api")
+	if err != nil {
+		return fmt.Errorf("setup tracing: %w", err)
+	}
+	defer func() {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer flushCancel()
+		if err := shutdownTracing(flushCtx); err != nil {
+			slog.Error("shutdown tracing", "error", err)
+		}
+	}()
+
+	flushSentry, err := telemetry.SetupSentry("skyvisor-api")
+	if err != nil {
+		return fmt.Errorf("setup sentry: %w", err)
+	}
+	defer flushSentry()
 
 	poolConfig, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -54,6 +79,15 @@ func run(ctx context.Context) error {
 	defer pool.Close()
 	if err := pool.Ping(startupCtx); err != nil {
 		return fmt.Errorf("connect to PostgreSQL: %w", err)
+	}
+
+	// Production uses the Helm migrate Job. Locally set AUTO_MIGRATE=true so
+	// schema applies without a separate go run ./cmd/migrate.
+	if cfg.AutoMigrate {
+		if err := database.Migrate(cfg.DatabaseURL); err != nil {
+			return fmt.Errorf("run migrations: %w", err)
+		}
+		slog.Info("database migrations applied on startup")
 	}
 
 	identity, err := auth.NewOIDCVerifier(ctx, cfg.OIDCIssuerURL, cfg.OIDCAudience)
@@ -81,16 +115,17 @@ func run(ctx context.Context) error {
 	}
 
 	hub := events.NewHub()
-	flightSource := aviation.New(cfg.AviationstackKey)
+	flightSource := aviation.NewCachedSource(aviation.New(cfg.AviationstackKey), 45*time.Second, 200*time.Millisecond)
 	accountStore := accounts.NewPostgresStore(pool)
 	watchStore := watches.NewPostgresStore(pool)
 	deviceStore := devices.NewPostgresStore(pool)
 	mailer := notify.New(notify.Config{
-		Host:     cfg.SMTPHost,
-		Port:     cfg.SMTPPort,
-		Username: cfg.SMTPUsername,
-		Password: cfg.SMTPPassword,
-		From:     cfg.SMTPFrom,
+		Host:         cfg.SMTPHost,
+		Port:         cfg.SMTPPort,
+		Username:     cfg.SMTPUsername,
+		Password:     cfg.SMTPPassword,
+		From:         cfg.SMTPFrom,
+		ResendAPIKey: cfg.ResendAPIKey,
 	})
 	billingService := billing.New(billing.Config{
 		SecretKey:           cfg.StripeSecretKey,
@@ -123,21 +158,30 @@ func run(ctx context.Context) error {
 		slog.Warn("apns not configured; ios push alerts will log only")
 	}
 	pusher := push.MultiPusher{APNS: apnsPusher, Fallback: push.LogPusher{}}
+	integrationService := integrations.New(integrations.NewPostgresStore(pool), cfg.WebhookSigningKey)
+	if integrationService == nil {
+		slog.Warn("webhook integrations disabled; set WEBHOOK_SIGNING_KEY to at least 32 characters")
+	}
 
 	handler := httpapi.New(httpapi.Dependencies{
-		Auth:      identity,
-		Accounts:  accountStore,
-		Trips:     trips.NewPostgresStore(pool),
-		Watches:   watchStore,
-		Shares:    shares.NewPostgresStore(pool),
-		Devices:   deviceStore,
-		Flights:   flightSource,
-		Assistant: ai,
-		Importer:  importer,
-		Hub:       hub,
-		Billing:   billingService,
-		Mailer:    mailer,
-		Ready:     pool.Ping,
+		Auth:         identity,
+		Accounts:     accountStore,
+		Trips:        trips.NewPostgresStore(pool),
+		Watches:      watchStore,
+		Shares:       shares.NewPostgresStore(pool),
+		Devices:      deviceStore,
+		Teams:        teams.NewPostgresStore(pool),
+		Usage:        usage.NewPostgresStore(pool),
+		Operations:   operations.NewPostgresStore(pool),
+		Integrations: integrationService,
+		PATs:         pats.NewPostgresStore(pool),
+		Flights:      flightSource,
+		Assistant:    ai,
+		Importer:     importer,
+		Hub:          hub,
+		Billing:      billingService,
+		Mailer:       mailer,
+		Ready:        pool.Ping,
 	})
 	server := &http.Server{
 		Addr:              cfg.Address,
