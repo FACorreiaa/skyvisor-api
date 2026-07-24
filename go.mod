@@ -55,6 +55,4 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 )
 
-require github.com/FACorreiaa/skyvisor-go-shared v0.0.0
-
-replace github.com/FACorreiaa/skyvisor-go-shared => ../skyvisor-go-shared
+require github.com/FACorreiaa/skyvisor-go-shared v0.1.0
